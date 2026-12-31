@@ -34,6 +34,7 @@ class OpenLessApplication : Application() {
         }
         if (isMainProcess()) {
             OpenLessShizukuBridge.initialize()
+            OpenLessDockBridge.attach(this)
         }
         recordProcessRestart()
         registerActivityLifecycleCallbacks(

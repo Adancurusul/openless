@@ -23,6 +23,7 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
         private set
     private var revoked = false
     private var pendingEnd: Command? = null
+    private var previousPendingEnd: Command? = null
     private var endSent = false
     private val retired = LinkedHashSet<String>()
 
@@ -37,6 +38,7 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
         active = true
         ending = false
         pendingEnd = null
+        previousPendingEnd = null
         endSent = false
         return Command("start", id, translation = translation)
     }
@@ -44,6 +46,11 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
     fun end(cancel: Boolean = false, translation: Boolean = false, quickNote: Boolean = false, raw: Boolean? = null): Command? {
         if (revoked || !active) return null
         if (ending && (!cancel || pendingEnd?.action == "cancel")) return null
+        if (cancel && pendingEnd != null && pendingEnd?.action == "stop") {
+            previousPendingEnd = pendingEnd
+        } else {
+            previousPendingEnd = null
+        }
         ending = true
         val command = Command(if (cancel) "cancel" else "stop", requestId, sessionId, translation, quickNote, raw)
         pendingEnd = command
@@ -65,6 +72,7 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
         val pending = pendingEnd
         if (pending != null && !endSent) {
             endSent = true
+            previousPendingEnd = null
             return pending.copy(sessionId = session)
         }
         return null
@@ -81,12 +89,31 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
         active = false
         ending = false
         pendingEnd = null
+        previousPendingEnd = null
         endSent = false
         sessionId = null
         return true
     }
 
     fun rejected(request: Long): Boolean = if (sessionId == null) terminal(request, null) else false
+
+    fun endDeliveryFailed(request: Long, action: String): Boolean {
+        if (revoked || !active || request != requestId) return false
+        if (pendingEnd?.action != action) return false
+        val priorStop = if (action == "cancel") previousPendingEnd else null
+        previousPendingEnd = null
+        if (priorStop != null) {
+            // Failed cancel upgrade must restore the previously queued STOP rather than discarding it.
+            pendingEnd = priorStop
+            ending = true
+            endSent = false
+            return true
+        }
+        ending = false
+        endSent = false
+        pendingEnd = null
+        return true
+    }
 
     fun classify(session: String?): Frame = when {
         revoked || session == null || !canonical(session) || retired.contains(session) -> Frame.IGNORE
@@ -101,6 +128,7 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
         active = false
         ending = false
         pendingEnd = null
+        previousPendingEnd = null
         endSent = false
         sessionId = null
     }

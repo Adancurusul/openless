@@ -15,6 +15,18 @@ const PERMISSIONS = [
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.ACCESS_NETWORK_STATE',
+  'com.openless.dock.permission.DOCK_BRIDGE',
+];
+
+const PERMISSION_DEFINITIONS = [
+  {
+    name: 'com.openless.dock.permission.DOCK_BRIDGE',
+    protectionLevel: 'signature',
+  },
+];
+
+const QUERY_PACKAGES = [
+  'com.openless.dock',
 ];
 
 const APPLICATION_SNIPPET = `
@@ -61,6 +73,18 @@ const SERVICE_SNIPPETS = [
   `<receiver
             android:name=".OpenLessVocabularyReceiver"
             android:exported="false" />`,
+  `<receiver
+            android:name=".OpenLessDockBridgeReceiver"
+            android:exported="true"
+            android:permission="com.openless.dock.permission.DOCK_BRIDGE">
+            <intent-filter>
+                <action android:name="com.openless.app.action.DOCK_TOGGLE_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_START_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_STOP_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_CANCEL_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_VOICE_POLISH" />
+            </intent-filter>
+        </receiver>`,
   `<receiver
             android:name=".OpenLessAccessibilityCommandReceiver"
             android:process=":accessibility"
@@ -119,13 +143,83 @@ function parseArgs(argv) {
   return { dryRun };
 }
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function xmlAttr(attrName, value) {
+  const escapedAttr = escapeRegex(attrName);
+  const escapedValue = escapeRegex(value);
+  return `\\b${escapedAttr}\\s*=\\s*(?:"${escapedValue}"|'${escapedValue}')`;
+}
+
+function stripXmlComments(xml) {
+  return xml.replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function maskXmlComments(xml) {
+  const comments = [];
+  const masked = xml.replace(/<!--[\s\S]*?-->/g, (comment) => {
+    const idx = comments.push(comment) - 1;
+    return `\u0000OPENLESS_XML_COMMENT_${idx}\u0000`;
+  });
+  return {
+    masked,
+    restore: (text) =>
+      text.replace(/\u0000OPENLESS_XML_COMMENT_(\d+)\u0000/g, (_, idx) => comments[Number(idx)]),
+  };
+}
+
 function permissionExists(manifestXml, permissionName) {
-  const escaped = permissionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`<uses-permission[^>]*android:name="${escaped}"[^>]*\\/?>`).test(manifestXml);
+  return new RegExp(`<uses-permission\\b[^>]*${xmlAttr('android:name', permissionName)}[^>]*\\/?>`).test(
+    stripXmlComments(manifestXml),
+  );
+}
+
+function mergePermissionDefinitions(manifestXml) {
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
+  let changed = false;
+  for (const { name, protectionLevel } of PERMISSION_DEFINITIONS) {
+    const tagRe = new RegExp(
+      `<permission\\b([^>]*${xmlAttr('android:name', name)}[^>]*)\\s*(?:\\/>|>[\\s\\S]*?<\\/permission>)`,
+      'g',
+    );
+    const canonical = `    <permission android:name="${name}" android:protectionLevel="${protectionLevel}" />`;
+    const matches = [...content.matchAll(tagRe)];
+    if (matches.length > 0) {
+      const firstAttrs = matches[0][1];
+      const alreadyCanonical =
+        matches.length === 1 &&
+        matches[0][0].endsWith('/>') &&
+        new RegExp(xmlAttr('android:protectionLevel', protectionLevel)).test(firstAttrs);
+      if (alreadyCanonical) {
+        continue;
+      }
+      let replacedFirst = false;
+      content = content.replace(tagRe, () => {
+        if (!replacedFirst) {
+          replacedFirst = true;
+          return canonical.trim();
+        }
+        return '';
+      });
+      changed = true;
+      continue;
+    }
+    const applicationIdx = content.indexOf('<application');
+    if (applicationIdx === -1) {
+      throw new Error('Target manifest is missing <application>');
+    }
+    content = `${content.slice(0, applicationIdx)}${canonical}\n${content.slice(applicationIdx)}`;
+    changed = true;
+  }
+  return { content: restore(content), changed };
 }
 
 function mergePermissions(manifestXml) {
-  let content = manifestXml;
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
   let changed = false;
   for (const name of PERMISSIONS) {
     if (permissionExists(content, name)) {
@@ -139,18 +233,48 @@ function mergePermissions(manifestXml) {
     content = `${content.slice(0, applicationIdx)}${line}\n${content.slice(applicationIdx)}`;
     changed = true;
   }
-  return { content, changed };
+  return { content: restore(content), changed };
+}
+
+function mergeQueries(manifestXml) {
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
+  let changed = false;
+  for (const pkg of QUERY_PACKAGES) {
+    if (new RegExp(`<package\\b[^>]*${xmlAttr('android:name', pkg)}[^>]*\\/?>`).test(content)) {
+      continue;
+    }
+    const queriesCloseIdx = content.indexOf('</queries>');
+    if (queriesCloseIdx !== -1) {
+      content = `${content.slice(0, queriesCloseIdx)}        <package android:name="${pkg}" />\n    ${content.slice(queriesCloseIdx)}`;
+      changed = true;
+      continue;
+    }
+    const applicationIdx = content.indexOf('<application');
+    if (applicationIdx === -1) {
+      throw new Error('Target manifest is missing <application>');
+    }
+    const block = `    <queries>\n        <package android:name="${pkg}" />\n    </queries>\n`;
+    content = `${content.slice(0, applicationIdx)}${block}${content.slice(applicationIdx)}`;
+    changed = true;
+  }
+  return { content: restore(content), changed };
 }
 
 function ensureApplicationName(manifestXml) {
-  if (/android:name="\.OpenLessApplication"/.test(manifestXml)) {
+  const { masked, restore } = maskXmlComments(manifestXml);
+  const appTagMatch = masked.match(/<application\b[^>]*>/);
+  if (!appTagMatch) {
     return { content: manifestXml, changed: false };
   }
-  const updated = manifestXml.replace(
+  if (new RegExp(xmlAttr('android:name', '.OpenLessApplication')).test(appTagMatch[0])) {
+    return { content: manifestXml, changed: false };
+  }
+  const updated = masked.replace(
     /<application(\s|>)/,
     '<application android:name=".OpenLessApplication"$1',
   );
-  return { content: updated, changed: updated !== manifestXml };
+  return { content: restore(updated), changed: updated !== masked };
 }
 
 function snippetExists(manifestXml, marker) {
@@ -158,23 +282,97 @@ function snippetExists(manifestXml, marker) {
 }
 
 function mergeApplicationChildren(manifestXml) {
-  let content = manifestXml;
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
   let changed = false;
-  const closingIdx = content.indexOf('</application>');
-  if (closingIdx === -1) {
-    throw new Error('Target manifest is missing </application>');
-  }
 
   for (const snippet of SERVICE_SNIPPETS) {
     const marker = snippet.match(/android:name="([^"]+)"/)?.[1];
-    if (!marker || snippetExists(content, marker)) {
+    if (!marker) {
       continue;
+    }
+    if (marker === '.OpenLessDockBridgeReceiver') {
+      const receiverRe = new RegExp(
+        `<receiver\\b([^>]*${xmlAttr('android:name', '.OpenLessDockBridgeReceiver')}[^>]*)(?:\\/>|>([\\s\\S]*?)<\\/receiver>)`,
+        'g',
+      );
+      const hasAction = (body, action) =>
+        new RegExp(`<action\\b[^>]*${xmlAttr('android:name', action)}[^>]*\\/>`).test(body);
+      const isProtectedReceiver = (attrs, rawBody) => {
+        const body = rawBody ?? '';
+        return (
+          new RegExp(xmlAttr('android:permission', 'com.openless.dock.permission.DOCK_BRIDGE')).test(attrs) &&
+          new RegExp(xmlAttr('android:exported', 'true')).test(attrs) &&
+          hasAction(body, 'com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_START_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_STOP_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_CANCEL_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_VOICE_POLISH')
+        );
+      };
+      const realMatches = [...content.matchAll(receiverRe)];
+      if (realMatches.length > 0) {
+        const alreadySingleCanonical =
+          realMatches.length === 1 && isProtectedReceiver(realMatches[0][1], realMatches[0][2]);
+        if (!alreadySingleCanonical) {
+          let emittedCanonical = false;
+          content = content.replace(receiverRe, () => {
+            if (!emittedCanonical) {
+              emittedCanonical = true;
+              return snippet;
+            }
+            return '';
+          });
+          changed = true;
+        }
+        continue;
+      }
+      const closingIdx = content.indexOf('</application>');
+      if (closingIdx === -1) {
+        throw new Error('Target manifest is missing </application>');
+      }
+      content = `${content.slice(0, closingIdx)}        ${snippet}\n${content.slice(closingIdx)}`;
+      changed = true;
+      continue;
+    }
+    if (marker === '.OpenLessOverlayService') {
+      const serviceRe = new RegExp(
+        `<service\\b([^>]*${xmlAttr('android:name', '.OpenLessOverlayService')}[^>]*)(?:\\/>|>([\\s\\S]*?)<\\/service>)`,
+        'g',
+      );
+      const realMatches = [...content.matchAll(serviceRe)];
+      if (realMatches.length > 0) {
+        const attrs = realMatches[0][1];
+        const alreadyCanonical =
+          realMatches.length === 1 &&
+          new RegExp(xmlAttr('android:exported', 'false')).test(attrs) &&
+          new RegExp(xmlAttr('android:foregroundServiceType', 'microphone')).test(attrs);
+        if (!alreadyCanonical) {
+          let emittedCanonical = false;
+          content = content.replace(serviceRe, () => {
+            if (!emittedCanonical) {
+              emittedCanonical = true;
+              return snippet;
+            }
+            return '';
+          });
+          changed = true;
+        }
+        continue;
+      }
+    }
+    if (snippetExists(content, marker)) {
+      continue;
+    }
+    const closingIdx = content.indexOf('</application>');
+    if (closingIdx === -1) {
+      throw new Error('Target manifest is missing </application>');
     }
     content = `${content.slice(0, closingIdx)}        ${snippet}\n${content.slice(closingIdx)}`;
     changed = true;
   }
 
-  return { content, changed };
+  return { content: restore(content), changed };
 }
 
 function updateRuntimeServicePurpose(manifestXml) {
@@ -234,7 +432,9 @@ function main() {
   let changed = false;
 
   for (const step of [
+    mergePermissionDefinitions,
     mergePermissions,
+    mergeQueries,
     ensureApplicationName,
     mergeApplicationChildren,
     updateRuntimeServicePurpose,

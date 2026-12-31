@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <queries><package android:name="moe.shizuku.privileged.api" /></queries>
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="com.openless.dock" />
+    </queries>
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -13,6 +16,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <permission
+        android:name="com.openless.dock.permission.DOCK_BRIDGE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.openless.dock.permission.DOCK_BRIDGE" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <application
@@ -50,6 +57,18 @@
         <receiver android:name=".OpenLessAccessibilityCommandReceiver"
             android:process=":accessibility" android:exported="false" />
         <receiver android:name=".OpenLessVocabularyReceiver" android:exported="false" />
+        <receiver
+            android:name=".OpenLessDockBridgeReceiver"
+            android:exported="true"
+            android:permission="com.openless.dock.permission.DOCK_BRIDGE">
+            <intent-filter>
+                <action android:name="com.openless.app.action.DOCK_TOGGLE_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_START_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_STOP_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_CANCEL_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_VOICE_POLISH" />
+            </intent-filter>
+        </receiver>
         <receiver android:name=".mainui.capture.NativeCapturedInsertionReceiver"
             android:process=":accessibility" android:exported="false" />
         <service android:name=".OpenLessAccessibilityService"
