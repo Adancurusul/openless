@@ -45,6 +45,7 @@ class OpenLessApplication : Application(), Application.ActivityLifecycleCallback
         registerActivityLifecycleCallbacks(this)
         if (currentProcessName() == packageName) {
             OpenLessShizukuBridge.initialize()
+            OpenLessDockBridge.attach(this)
             events = NativeCoreEvents.observe(this)
             NativeRuntime.ensureStarted(this)
         }

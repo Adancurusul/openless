@@ -154,6 +154,7 @@ try {
   for (const [source, destination] of [
     ['kotlin/ImeGestureSession.kt', 'src/main/java/com/openless/app/ImeGestureSession.kt'],
     ['kotlin/OpenLessProducerCaptureBridge.kt', 'src/main/java/com/openless/app/OpenLessProducerCaptureBridge.kt'],
+    ['kotlin/OpenLessDockBridgeReceiver.kt', 'src/main/java/com/openless/app/OpenLessDockBridgeReceiver.kt'],
     ['kotlin/ImeKeyboardModels.kt', 'src/main/java/com/openless/app/ImeKeyboardModels.kt'],
     ['kotlin/ImeTypingPanel.kt', 'src/main/java/com/openless/app/ImeTypingPanel.kt'],
     [
@@ -163,6 +164,10 @@ try {
     [
       'kotlin/test/ImeGestureSessionTest.kt',
       'src/test/java/com/openless/app/ImeGestureSessionTest.kt',
+    ],
+    [
+      'kotlin/test/OpenLessDockBridgeTest.kt',
+      'src/test/java/com/openless/app/OpenLessDockBridgeTest.kt',
     ],
   ]) {
     assert.equal(

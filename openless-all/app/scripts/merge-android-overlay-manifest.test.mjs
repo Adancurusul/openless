@@ -33,6 +33,18 @@ try {
     assert.equal(run(), first, 'repeated merge must preserve the complete document');
     assert.equal(run(), first);
     assert.ok(first.includes(other), 'unrelated filter must survive');
+    assert.ok(
+      first.includes('android:name="com.openless.dock.permission.DOCK_BRIDGE"'),
+      'dock bridge permission must be merged',
+    );
+    assert.ok(
+      first.includes('android:name="com.openless.dock"'),
+      'dock package visibility query must be merged',
+    );
+    assert.ok(
+      first.includes('android:name=".OpenLessDockBridgeReceiver"'),
+      'dock bridge receiver must be merged',
+    );
     const parsed = spawnSync(
       process.platform === 'win32' ? 'python' : 'python3',
       [

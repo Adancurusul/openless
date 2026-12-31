@@ -10,6 +10,7 @@ object OpenLessOverlayBridge {
 
     @Volatile var listener: OverlayStateListener? = null
     @Volatile var imeListener: OverlayStateListener? = null
+    @Volatile var dockBridgeListener: OverlayStateListener? = null
     @Volatile var imeSessionListener: ((String) -> Unit)? = null
 
     interface OverlayStateListener {
@@ -33,6 +34,7 @@ object OpenLessOverlayBridge {
         mainHandler.post {
             listener?.onCapsuleStateChangedWithSession(state, message, level, identity)
             imeListener?.onCapsuleStateChangedWithSession(state, message, level, identity)
+            dockBridgeListener?.onCapsuleStateChangedWithSession(state, message, level, identity)
         }
     }
 

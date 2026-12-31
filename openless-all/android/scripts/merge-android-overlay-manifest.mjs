@@ -15,6 +15,11 @@ const PERMISSIONS = [
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.ACCESS_NETWORK_STATE',
+  'com.openless.dock.permission.DOCK_BRIDGE',
+];
+
+const QUERY_PACKAGES = [
+  'com.openless.dock',
 ];
 
 const APPLICATION_SNIPPET = `
@@ -61,6 +66,18 @@ const SERVICE_SNIPPETS = [
   `<receiver
             android:name=".OpenLessVocabularyReceiver"
             android:exported="false" />`,
+  `<receiver
+            android:name=".OpenLessDockBridgeReceiver"
+            android:exported="true"
+            android:permission="com.openless.dock.permission.DOCK_BRIDGE">
+            <intent-filter>
+                <action android:name="com.openless.app.action.DOCK_TOGGLE_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_START_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_STOP_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_CANCEL_DICTATION" />
+                <action android:name="com.openless.app.action.DOCK_VOICE_POLISH" />
+            </intent-filter>
+        </receiver>`,
   `<receiver
             android:name=".OpenLessAccessibilityCommandReceiver"
             android:process=":accessibility"
@@ -137,6 +154,31 @@ function mergePermissions(manifestXml) {
       throw new Error('Target manifest is missing <application>');
     }
     content = `${content.slice(0, applicationIdx)}${line}\n${content.slice(applicationIdx)}`;
+    changed = true;
+  }
+  return { content, changed };
+}
+
+function mergeQueries(manifestXml) {
+  let content = manifestXml;
+  let changed = false;
+  for (const pkg of QUERY_PACKAGES) {
+    const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`<package[^>]*android:name="${escaped}"[^>]*\\/?>`).test(content)) {
+      continue;
+    }
+    const queriesCloseIdx = content.indexOf('</queries>');
+    if (queriesCloseIdx !== -1) {
+      content = `${content.slice(0, queriesCloseIdx)}        <package android:name="${pkg}" />\n    ${content.slice(queriesCloseIdx)}`;
+      changed = true;
+      continue;
+    }
+    const applicationIdx = content.indexOf('<application');
+    if (applicationIdx === -1) {
+      throw new Error('Target manifest is missing <application>');
+    }
+    const block = `    <queries>\n        <package android:name="${pkg}" />\n    </queries>\n`;
+    content = `${content.slice(0, applicationIdx)}${block}${content.slice(applicationIdx)}`;
     changed = true;
   }
   return { content, changed };
@@ -235,6 +277,7 @@ function main() {
 
   for (const step of [
     mergePermissions,
+    mergeQueries,
     ensureApplicationName,
     mergeApplicationChildren,
     updateRuntimeServicePurpose,
