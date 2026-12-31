@@ -476,8 +476,10 @@ class OpenLessDockBridgeStateTracker {
     }
 
     private fun recordAbortedStart(sessionId: Long) {
-        if (sessionId <= 0L) return
-        if (sessionId in 1L until OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID && sessionId > watermark) {
+        // START/TOGGLE/POLISH already reject sessionId >= MAX_INCOMING_SESSION_ID at the protocol gate,
+        // so high-range STOP/CANCEL IDs never need tombstones and must never advance retiredSessionFloor.
+        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) return
+        if (sessionId > watermark) {
             watermark = sessionId
         }
         if (sessionId <= retiredSessionFloor) return

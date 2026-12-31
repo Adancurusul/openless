@@ -457,6 +457,18 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 retireLegacyUuid(cleanUuid ?: legacyActiveSessionUuid, propagateToDockBridge = false)
                 legacyActiveSessionUuid = null
             } else if (cleanUuid != null) {
+                if (legacyActiveSessionUuid == null && (headlessDockOwned || legacyDockSessionId > 0L)) {
+                    val snapshot = readLegacyBackendDictationSnapshot()
+                    val snapshotUuid = snapshot?.second
+                    if (snapshot != null &&
+                        OpenLessDockBridgeProtocol.isActiveLegacyDictationPhase(snapshot.first) &&
+                        snapshotUuid != null &&
+                        snapshotUuid != cleanUuid
+                    ) {
+                        retireLegacyUuid(cleanUuid, propagateToDockBridge = true)
+                        return
+                    }
+                }
                 if (legacyActiveSessionUuid != null && legacyActiveSessionUuid != cleanUuid) {
                     if (headlessDockOwned || legacyDockSessionId > 0L) {
                         // Ignore foreign UUID frames while Dock owns the active legacy capture.
@@ -584,26 +596,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     nativeBindingDockSessionId > 0L &&
                     nativeBinding?.active == true
                 if (hasActiveVisibleNativeDockCapture) {
-                    headlessDockOwned = true
-                    val activeBinding = nativeBinding
-                    val previousRoot = nativeRoot
-                    if (previousRoot != null) {
-                        previousRoot.setOnClickListener(null)
-                        previousRoot.setOnTouchListener(null)
-                        previousRoot.isClickable = false
-                        previousRoot.isEnabled = false
-                        nativeRoot = null
-                    }
-                    if (activeBinding != null) {
-                        runCatching {
-                            nativeCapture?.updateOwner(
-                                activeBinding.owner,
-                                active = true,
-                                attached = true,
-                                sensitive = false,
-                            )
-                        }
-                    }
+                    promoteVisibleNativeDockCaptureToHeadless()
                     hideOverlay()
                     return START_NOT_STICKY
                 }
@@ -1152,6 +1145,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     private fun maybeStopHeadlessAfterTerminalState() {
         legacyDockSessionId = 0L
+        demoteFromRecordingForeground()
         if (headlessDockOwned && rootView == null) {
             stopServiceIfRootlessAndIdle(latestStartId)
         }
@@ -1287,9 +1281,16 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     private fun replaceOverlay() = withOverlayLock {
-        if (nativeCapture != null && headlessDockOwned && rootView == null && nativeBinding?.active == true) {
-            pendingShowOverlayAfterHeadless = overlayDisplayAllowed()
-            Log.i(TAG, "overlay replace deferred until active headless Dock capture ends")
+        if (nativeCapture != null && nativeBindingDockSessionId > 0L && nativeBinding?.active == true) {
+            if (!overlayDisplayAllowed()) {
+                promoteVisibleNativeDockCaptureToHeadless()
+                clearAllOverlayRoots()
+                return@withOverlayLock
+            }
+            if (rootView == null) {
+                pendingShowOverlayAfterHeadless = true
+            }
+            Log.i(TAG, "overlay replace deferred until active Dock capture ends")
             return@withOverlayLock
         }
         windowManager = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
@@ -1325,7 +1326,40 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         }
     }
 
+    private fun promoteVisibleNativeDockCaptureToHeadless(): Boolean {
+        if (nativeCapture == null || nativeBindingDockSessionId <= 0L || nativeBinding?.active != true) {
+            return false
+        }
+        headlessDockOwned = true
+        val activeBinding = nativeBinding
+        val previousRoot = nativeRoot
+        if (previousRoot != null) {
+            previousRoot.setOnClickListener(null)
+            previousRoot.setOnTouchListener(null)
+            previousRoot.isClickable = false
+            previousRoot.isEnabled = false
+            nativeRoot = null
+        }
+        if (activeBinding != null) {
+            runCatching {
+                nativeCapture?.updateOwner(
+                    activeBinding.owner,
+                    active = true,
+                    attached = true,
+                    sensitive = false,
+                )
+            }
+        }
+        return true
+    }
+
     private fun clearAllOverlayRoots(): Int {
+        if (nativeAlive) {
+            promoteVisibleNativeDockCaptureToHeadless()
+            if (nativeCapture == null && legacyDockSessionId > 0L && (recording || processing || sessionOwnership.owned)) {
+                headlessDockOwned = true
+            }
+        }
         if (nativeRoot != null || !(headlessDockOwned && nativeBinding?.active == true)) {
             revokeNativeRoot()
         }
@@ -1556,7 +1590,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             showOverlay()
             return
         }
-        if (!recording && !processing) {
+        if (!recording && !processing && nativeBinding?.active != true) {
             hideOverlay()
         }
     }
