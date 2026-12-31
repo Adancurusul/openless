@@ -242,12 +242,17 @@ class OpenLessDockBridgeTest {
         }
         t2.reserveDockStart(1L)
         assertTrue(t2.markPendingStartAborted(1L))
-        // Native Dock start awaiting UUID confirmation must ignore UUID-less idle frames
+        // Native Dock start awaiting authoritative UUID confirmation must ignore BOTH UUID-less and foreign UUID frames
         val t3 = OpenLessDockBridgeStateTracker()
         assertEquals(7L, t3.beginDockSession(7L, requiresNativeUuid = true))
         assertNull(t3.onCapsuleState("idle", null))
+        assertNull(t3.onCapsuleState("recording", "uuid-foreign-hijack"))
+        assertNull(t3.onCapsuleState("idle", "uuid-foreign-hijack"))
         assertEquals(7L, t3.activeSessionId())
         assertFalse(t3.isStartAborted(7L))
+        t3.bindNativeSessionUuid(7L, "uuid-authoritative-7")
+        assertEquals("recording" to 7L, t3.onCapsuleState("recording", "uuid-authoritative-7"))
+        assertEquals("idle" to 7L, t3.onCapsuleState("done", "uuid-authoritative-7"))
     }
 
     @Test

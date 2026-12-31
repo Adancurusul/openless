@@ -390,7 +390,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     retireLegacyUuid(cleanUuid)
                     return
                 }
-                if (cleanUuid == null && legacyActiveSessionUuid != null && headlessDockOwned) {
+                if (cleanUuid == null && legacyActiveSessionUuid != null && (headlessDockOwned || legacyDockSessionId > 0L)) {
                     return
                 }
                 retireLegacyUuid(cleanUuid ?: legacyActiveSessionUuid)
@@ -693,6 +693,8 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         if (rootView == null) {
             headlessDockOwned = true
         }
+        retireLegacyUuid(legacyActiveSessionUuid)
+        legacyActiveSessionUuid = null
         beginDictationFromOverlay(translation = false)
         if (recording) {
             legacyDockSessionId = boundSessionId
@@ -803,6 +805,8 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 return
             }
             legacyDockSessionId = 0L
+            retireLegacyUuid(legacyActiveSessionUuid)
+            legacyActiveSessionUuid = null
             sessionOwnership.release()
             recording = false
             processing = false
@@ -945,6 +949,8 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         nativeAlive = false
         val staleLegacyDockId = legacyDockSessionId
         legacyDockSessionId = 0L
+        retireLegacyUuid(legacyActiveSessionUuid)
+        legacyActiveSessionUuid = null
         revokeNativeRoot()
         if (nativeCapture == null && staleLegacyDockId > 0L) {
             OpenLessDockBridge.emitTerminalIdleForSession(this, staleLegacyDockId)

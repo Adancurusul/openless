@@ -222,8 +222,9 @@ class OpenLessDockBridgeStateTracker {
             return null
         }
 
-        // Do not let unrelated foreign capsule frames adopt or clear a pending Dock start reservation.
-        if (activeSessionReservedForStart) {
+        // Do not let unrelated foreign capsule frames adopt or clear a pending Dock start reservation
+        // or an unconfirmed native-host Dock start awaiting authoritative bindNativeSessionUuid().
+        if (activeSessionReservedForStart || (activeSessionRequiresNativeUuid && activeNativeSessionUuid == null)) {
             return null
         }
 
