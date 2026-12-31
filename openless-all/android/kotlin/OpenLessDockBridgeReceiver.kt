@@ -60,6 +60,49 @@ object OpenLessDockBridgeProtocol {
         "done", "idle", "cancelled", "error" -> STATE_IDLE
         else -> null
     }
+
+    fun isActiveLegacyDictationPhase(phase: String?): Boolean = when (phase?.trim()?.lowercase()) {
+        "starting", "recording", "transcribing", "polishing", "inserting" -> true
+        else -> false
+    }
+
+    private val okTrueRegex = Regex(""""ok"\s*:\s*true\b""")
+    private val dictationObjectRegex = Regex(""""dictation"\s*:\s*\{([^{}]*)\}""")
+    private val phaseFieldRegex = Regex(""""phase"\s*:\s*"([^"]+)"""")
+    private val sessionIdFieldRegex = Regex(""""sessionId"\s*:\s*"([^"]+)"""")
+
+    /** Parses (phase, sessionId) from OpenLessNative.nativeBackendSnapshot() JSON payload. */
+    fun parseLegacyBackendDictationSnapshot(snapshotJson: String?): Pair<String, String?>? {
+        if (snapshotJson.isNullOrBlank()) return null
+        val jsonParsed = try {
+            val root = org.json.JSONObject(snapshotJson)
+            if (!root.optBoolean("ok", false)) return null
+            val dictation = root.optJSONObject("payload")?.optJSONObject("dictation") ?: return null
+            val phase = dictation.optString("phase").trim().takeIf { it.isNotEmpty() } ?: return null
+            val sessionId = dictation.optString("sessionId")
+                .trim()
+                .takeUnless { it.isEmpty() || it == "null" }
+            return phase to sessionId
+        } catch (err: RuntimeException) {
+            if (err.message?.contains("not mocked", ignoreCase = true) == true ||
+                err.message?.contains("Stub!", ignoreCase = true) == true
+            ) {
+                null
+            } else {
+                return null
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (jsonParsed != null) return jsonParsed
+        if (!okTrueRegex.containsMatchIn(snapshotJson)) return null
+        val dictationBody = dictationObjectRegex.find(snapshotJson)?.groupValues?.getOrNull(1) ?: return null
+        val phase = phaseFieldRegex.find(dictationBody)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val sessionId = sessionIdFieldRegex.find(dictationBody)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeUnless { it.isEmpty() || it == "null" }
+        return phase to sessionId
+    }
 }
 
 /**
@@ -180,6 +223,13 @@ class OpenLessDockBridgeStateTracker {
         recordAbortedStart(sessionId)
     }
 
+    fun markForeignStopOrCancelAborted(sessionId: Long) {
+        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) return
+        if (isForeignMirroredSession(sessionId)) {
+            recordAbortedStart(sessionId)
+        }
+    }
+
     fun isStartAborted(sessionId: Long): Boolean =
         sessionId > 0L && (
             sessionId <= retiredSessionFloor ||
@@ -251,7 +301,11 @@ class OpenLessDockBridgeStateTracker {
         return active == 0L || active == incomingSessionId
     }
 
-    fun onCapsuleState(rawState: String?, nativeSessionUuid: String?): Pair<String, Long>? {
+    fun onCapsuleState(
+        rawState: String?,
+        nativeSessionUuid: String?,
+        allowUnboundLegacyAbort: Boolean = true,
+    ): Pair<String, Long>? {
         val mapped = OpenLessDockBridgeProtocol.mapCapsuleState(rawState) ?: return null
         val rank = phaseRankOf(mapped)
         val cleanUuid = nativeSessionUuid?.trim()?.takeIf { it.isNotEmpty() }
@@ -298,11 +352,10 @@ class OpenLessDockBridgeStateTracker {
             return recordEmission(mapped, activeNumericSessionId)
         }
         val rawLower = rawState?.trim()?.lowercase()
-        val isStartupAbortTerminal = rawLower == "error" || rawLower == "cancelled"
+        val isStartupAbortTerminal = allowUnboundLegacyAbort && (rawLower == "error" || rawLower == "cancelled")
         if (cleanUuid != null && activeNativeSessionUuid == null) {
             if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE && !isStartupAbortTerminal) {
-                // Uncorrelated "idle"/"done" from a prior UUID must never adopt or clear a fresh Dock session,
-                // while an unretired "error"/"cancelled" legitimately terminates a failed legacy startup.
+                // Uncorrelated "idle"/"done" (or backend-refuted stale cancel/error) must never clear a fresh Dock session.
                 retireNativeUuid(cleanUuid)
                 return null
             }
@@ -314,7 +367,7 @@ class OpenLessDockBridgeStateTracker {
                 )
         ) {
             // Once bound to a canonical native UUID, while awaiting native UUID confirmation, or
-            // when an unrelated UUID-less "idle"/"done" arrives for a Dock-owned session, ignore it.
+            // when an unrelated UUID-less terminal arrives for a Dock-owned session, ignore it.
             return null
         }
 
@@ -370,7 +423,9 @@ class OpenLessDockBridgeStateTracker {
             val id = activeNumericSessionId
             clearActiveSession()
             recordAbortedStart(id)
-            return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, id)
+            lastEmittedState = OpenLessDockBridgeProtocol.STATE_IDLE
+            lastEmittedSessionId = id
+            return OpenLessDockBridgeProtocol.STATE_IDLE to id
         }
         if (activeNumericSessionId > 0L &&
             !activeSessionOwnedByDock &&
@@ -382,8 +437,11 @@ class OpenLessDockBridgeStateTracker {
         if (requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
             if (requestedSessionId > watermark) watermark = requestedSessionId
             recordAbortedStart(requestedSessionId)
-            // Never clear an unrelated active session when reporting terminal idle for an older ID.
-            return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, requestedSessionId)
+            // Always emit explicit command-path terminal idle (even on repeated STOP/CANCEL retry)
+            // so Dock can recover a missed broadcast without clearing an unrelated active session.
+            lastEmittedState = OpenLessDockBridgeProtocol.STATE_IDLE
+            lastEmittedSessionId = requestedSessionId
+            return OpenLessDockBridgeProtocol.STATE_IDLE to requestedSessionId
         }
         return null
     }
@@ -441,7 +499,10 @@ class OpenLessDockBridgeStateTracker {
                     retiredHighRangeEnd = 0L
                 }
             } else {
-                val aboveCandidate = abortedStartSessions.minOrNull() ?: break
+                val aboveCandidate = abortedStartSessions
+                    .filter { activeNumericSessionId == 0L || it > activeNumericSessionId }
+                    .minOrNull()
+                    ?: break
                 abortedStartSessions.remove(aboveCandidate)
                 if (retiredHighRangeEnd > 0L && activeNumericSessionId > 0L && retiredHighRangeEnd < activeNumericSessionId) {
                     if (retiredHighRangeEnd > retiredSessionFloor) {
@@ -522,7 +583,13 @@ object OpenLessDockBridge {
             sessionId: String?,
         ) {
             val ctx = appContext ?: return
-            val emission = synchronized(lock) { tracker.onCapsuleState(state, sessionId) } ?: return
+            val cleanUuid = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+            val allowUnboundLegacyAbort = OpenLessOverlayService.instance
+                ?.isUnboundLegacyStartupAbortAuthoritative(cleanUuid)
+                ?: true
+            val emission = synchronized(lock) {
+                tracker.onCapsuleState(state, sessionId, allowUnboundLegacyAbort)
+            } ?: return
             deliverStateToDock(ctx, emission.first, emission.second)
         }
     }
@@ -551,6 +618,10 @@ object OpenLessDockBridge {
 
     fun markSessionAbortedIfInactive(sessionId: Long) {
         synchronized(lock) { tracker.markSessionAbortedIfInactive(sessionId) }
+    }
+
+    fun markForeignStopOrCancelAborted(sessionId: Long) {
+        synchronized(lock) { tracker.markForeignStopOrCancelAborted(sessionId) }
     }
 
     fun isStartAborted(sessionId: Long): Boolean =
@@ -735,7 +806,9 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     return
                 }
                 if (OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
-                    // Non-Dock producer owns this capture; overlay/Dock cannot stop it—never falsely emit idle.
+                    // Non-Dock producer owns this capture; overlay/Dock cannot stop it—never falsely emit idle,
+                    // and tombstone sessionId so a delayed START(sessionId) cannot run after the foreign capture ends.
+                    OpenLessDockBridge.markForeignStopOrCancelAborted(sessionId)
                     OpenLessDockBridge.reemitCurrentPhase(appCtx)
                     Log.i(TAG, "Refused $action for foreign mirrored session=$sessionId (nativeHost=$isNativeHost)")
                     return

@@ -375,6 +375,41 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         if (retiredLegacyUuids.size > 64) {
             retiredLegacyUuids.remove(retiredLegacyUuids.first())
         }
+        OpenLessDockBridge.retireNativeSessionUuid(clean)
+    }
+
+    private fun readLegacyBackendDictationSnapshot(): Pair<String, String?>? {
+        if (nativeCapture != null) return null
+        return runCatching {
+            OpenLessDockBridgeProtocol.parseLegacyBackendDictationSnapshot(
+                OpenLessNative.nativeBackendSnapshot(),
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * Authoritatively verifies whether an unbound legacy startup "error"/"cancelled" event reflects
+     * actual backend termination (vs. a delayed cancel from an earlier cancelled session A while
+     * newer Dock session B is actively starting/recording in the Rust backend).
+     */
+    internal fun isUnboundLegacyStartupAbortAuthoritative(cleanUuid: String?): Boolean {
+        if (nativeCapture != null) return false
+        if (cleanUuid != null && retiredLegacyUuids.contains(cleanUuid)) return false
+        if (legacyActiveSessionUuid != null) return cleanUuid == legacyActiveSessionUuid
+        val snapshot = readLegacyBackendDictationSnapshot() ?: return true
+        val (phase, snapshotUuid) = snapshot
+        if (OpenLessDockBridgeProtocol.isActiveLegacyDictationPhase(phase)) {
+            if (cleanUuid == null || snapshotUuid == null || snapshotUuid != cleanUuid) {
+                if (snapshotUuid != null && !retiredLegacyUuids.contains(snapshotUuid)) {
+                    legacyActiveSessionUuid = snapshotUuid
+                    if (legacyDockSessionId > 0L) {
+                        OpenLessDockBridge.bindNativeSessionUuid(legacyDockSessionId, snapshotUuid)
+                    }
+                }
+                return false
+            }
+        }
+        return true
     }
 
     override fun onCapsuleStateChangedWithSession(state: String, message: String?, level: Float, sessionId: String?) {
@@ -386,20 +421,23 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             val isTerminal = state == "done" || state == "idle" || state == "cancelled" || state == "error"
             val isStartupAbortTerminal = state == "cancelled" || state == "error"
             if (isTerminal) {
-                if (cleanUuid != null && legacyActiveSessionUuid == null && !isStartupAbortTerminal &&
-                    (headlessDockOwned || legacyDockSessionId > 0L)
-                ) {
-                    retireLegacyUuid(cleanUuid)
-                    return
-                }
                 if (cleanUuid != null && legacyActiveSessionUuid != null && cleanUuid != legacyActiveSessionUuid) {
                     retireLegacyUuid(cleanUuid)
                     return
                 }
-                if (cleanUuid == null && (headlessDockOwned || legacyDockSessionId > 0L) &&
-                    (legacyActiveSessionUuid != null || !isStartupAbortTerminal)
-                ) {
-                    return
+                if (cleanUuid != null && legacyActiveSessionUuid == null && (headlessDockOwned || legacyDockSessionId > 0L)) {
+                    if (!isStartupAbortTerminal || !isUnboundLegacyStartupAbortAuthoritative(cleanUuid)) {
+                        retireLegacyUuid(cleanUuid)
+                        return
+                    }
+                }
+                if (cleanUuid == null && (headlessDockOwned || legacyDockSessionId > 0L)) {
+                    if (legacyActiveSessionUuid != null ||
+                        !isStartupAbortTerminal ||
+                        !isUnboundLegacyStartupAbortAuthoritative(null)
+                    ) {
+                        return
+                    }
                 }
                 retireLegacyUuid(cleanUuid ?: legacyActiveSessionUuid)
                 legacyActiveSessionUuid = null
@@ -743,6 +781,15 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         beginDictationFromOverlay(translation = false)
         if (recording) {
             legacyDockSessionId = boundSessionId
+            readLegacyBackendDictationSnapshot()?.let { (phase, snapshotUuid) ->
+                if (OpenLessDockBridgeProtocol.isActiveLegacyDictationPhase(phase) &&
+                    snapshotUuid != null &&
+                    !retiredLegacyUuids.contains(snapshotUuid)
+                ) {
+                    legacyActiveSessionUuid = snapshotUuid
+                    OpenLessDockBridge.bindNativeSessionUuid(boundSessionId, snapshotUuid)
+                }
+            }
             OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_RECORDING, boundSessionId)
         } else {
             legacyDockSessionId = 0L
@@ -781,6 +828,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, sessionId)
                 }
             } else if (nativeMirrorSession != null || OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+                OpenLessDockBridge.markForeignStopOrCancelAborted(sessionId)
                 OpenLessDockBridge.reemitCurrentPhase(this)
                 showToast("当前录音由输入法发起，请在输入法中结束")
             } else {
@@ -790,6 +838,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             return
         }
         if (OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+            OpenLessDockBridge.markForeignStopOrCancelAborted(sessionId)
             OpenLessDockBridge.reemitCurrentPhase(this)
             return
         }
@@ -835,6 +884,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 // Keep native producer alive until terminal "cancelled" event confirms AudioRecord release.
                 endNative(cancel = true)
             } else if (nativeMirrorSession != null || OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+                OpenLessDockBridge.markForeignStopOrCancelAborted(sessionId)
                 OpenLessDockBridge.reemitCurrentPhase(this)
                 showToast("当前录音由输入法发起，请在输入法中取消")
             } else {
@@ -844,6 +894,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             return
         }
         if (OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+            OpenLessDockBridge.markForeignStopOrCancelAborted(sessionId)
             OpenLessDockBridge.reemitCurrentPhase(this)
             return
         }
@@ -856,6 +907,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 OpenLessDockBridge.reemitCurrentPhase(this)
                 return
             }
+            val cancellingSnapshotUuid = readLegacyBackendDictationSnapshot()?.second
             try {
                 OpenLessNative.nativeCancelDictation()
             } catch (error: Throwable) {
@@ -866,6 +918,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             }
             legacyDockSessionId = 0L
             retireLegacyUuid(legacyActiveSessionUuid)
+            retireLegacyUuid(cancellingSnapshotUuid)
             legacyActiveSessionUuid = null
             sessionOwnership.release()
             recording = false

@@ -149,6 +149,7 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
       <permission android:name = 'com.openless.dock.permission.DOCK_BRIDGE' android:protectionLevel = 'normal' />
       <!-- <application android:name=".OpenLessApplication"> -->
       <application>
+        <meta-data android:name=".OpenLessApplication" android:value="decoy" />
         <service android:name = '.OpenLessOverlayService' android:exported = 'true' />
         <receiver android:name = '.OpenLessDockBridgeReceiver' android:exported = 'true' />
         <activity android:name=".MainActivity" android:exported="true">${filter}</activity>

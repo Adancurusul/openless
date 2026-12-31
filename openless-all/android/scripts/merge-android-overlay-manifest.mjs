@@ -263,7 +263,11 @@ function mergeQueries(manifestXml) {
 
 function ensureApplicationName(manifestXml) {
   const { masked, restore } = maskXmlComments(manifestXml);
-  if (new RegExp(xmlAttr('android:name', '.OpenLessApplication')).test(masked)) {
+  const appTagMatch = masked.match(/<application\b[^>]*>/);
+  if (!appTagMatch) {
+    return { content: manifestXml, changed: false };
+  }
+  if (new RegExp(xmlAttr('android:name', '.OpenLessApplication')).test(appTagMatch[0])) {
     return { content: manifestXml, changed: false };
   }
   const updated = masked.replace(

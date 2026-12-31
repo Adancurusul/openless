@@ -363,6 +363,36 @@ class OpenLessDockBridgeTest {
         assertNull(allocTracker.emitTerminalIdle(0L))
         assertEquals(foreignId, allocTracker.activeSessionId())
         assertTrue(allocTracker.isForeignMirroredSession(foreignId))
+
+        // Foreign-session STOP/CANCEL explicitly tombstones its ID so delayed START(foreignId) cannot execute after completion
+        allocTracker.markForeignStopOrCancelAborted(foreignId)
+        assertEquals(foreignId, allocTracker.activeSessionId())
+        assertEquals("idle" to foreignId, allocTracker.onCapsuleState("done", "uuid-foreign-alloc"))
+        assertTrue(allocTracker.isStartAborted(foreignId))
+
+        // Repeated command-path emitTerminalIdle always re-emits idle so Dock can recover a missed broadcast
+        assertEquals("idle" to 42L, allocTracker.emitTerminalIdle(42L))
+        assertEquals("idle" to 42L, allocTracker.emitTerminalIdle(42L))
+
+        // Backend snapshot parsing and suppression of stale unbound legacy cancel while newer session B is live
+        val parsedActive = OpenLessDockBridgeProtocol.parseLegacyBackendDictationSnapshot(
+            """{"ok":true,"payload":{"dictation":{"phase":"starting","sessionId":"uuid-session-b"}}}""",
+        )
+        assertEquals("starting" to "uuid-session-b", parsedActive)
+        assertTrue(OpenLessDockBridgeProtocol.isActiveLegacyDictationPhase(parsedActive!!.first))
+        assertFalse(OpenLessDockBridgeProtocol.isActiveLegacyDictationPhase("cancelled"))
+
+        val staleCancelTracker = OpenLessDockBridgeStateTracker()
+        assertEquals(50L, staleCancelTracker.beginDockSession(50L, requiresNativeUuid = false))
+        assertNull(
+            staleCancelTracker.onCapsuleState(
+                rawState = "cancelled",
+                nativeSessionUuid = "uuid-stale-session-a",
+                allowUnboundLegacyAbort = false,
+            ),
+        )
+        assertEquals(50L, staleCancelTracker.activeSessionId())
+        assertFalse(staleCancelTracker.isStartAborted(50L))
     }
 
     @Test
