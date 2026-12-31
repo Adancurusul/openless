@@ -303,7 +303,6 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 pendingNativeVoiceEdit = false
                 val boundDockId = nativeBindingDockSessionId
                 nativeBindingDockSessionId = 0L
-                OpenLessDockBridge.retireNativeSessionUuid(session)
                 recording = false; processing = false
                 setArmed(false)
                 if (event.optString("kind") == "error") {
@@ -311,7 +310,10 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     showToast("语音输入失败，请检查 OpenLess 中的配置")
                 }
                 if (boundDockId > 0L) {
+                    OpenLessDockBridge.retireNativeSessionUuid(session)
                     OpenLessDockBridge.emitTerminalIdleForSession(this, boundDockId)
+                } else {
+                    OpenLessDockBridge.emitTerminalIdleForNativeUuid(this, session)
                 }
                 if (headlessDockOwned && rootView == null) {
                     headlessDockOwned = false
@@ -631,6 +633,15 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 headlessDockOwned = false
                 stopSelf(startId)
             }
+            return
+        }
+        val hasValidReservationOrLiveSession = OpenLessDockBridge.isPendingStartReservation(sessionId) ||
+            (OpenLessDockBridge.isDockOwnedSession() && OpenLessDockBridge.activeSessionId() == sessionId)
+        if (!hasValidReservationOrLiveSession) {
+            // Orphaned START delivered without an active in-process reservation (e.g. after process recreation).
+            OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
+            demoteTransientBridgeForegroundIfNeeded()
+            stopServiceIfRootlessAndIdle(startId)
             return
         }
         if (nativeCapture == null && instance !== this) {

@@ -280,6 +280,19 @@ class OpenLessDockBridgeTest {
         assertEquals("idle" to 16L, t5.emitTerminalIdle(16L))
         assertNull(t5.onCapsuleState("recording", "uuid-native-prebind-cancelled"))
         assertEquals(0L, t5.activeSessionId())
+
+        // Overlay-originated native termination clears active foreign mirrored session cleanly without stranding
+        val t6 = OpenLessDockBridgeStateTracker()
+        assertEquals("recording" to 1L, t6.onCapsuleState("recording", "uuid-overlay-foreign"))
+        assertTrue(t6.isForeignMirroredSession(1L))
+        assertEquals("idle" to 1L, t6.emitTerminalIdleForNativeUuid("uuid-overlay-foreign"))
+        assertEquals(0L, t6.activeSessionId())
+        assertFalse(t6.isForeignMirroredSession(0L))
+        assertFalse(t6.isStartAborted(1L))
+        // Late capsule frames for the completed overlay session are dropped and never resurrect it
+        assertNull(t6.onCapsuleState("done", "uuid-overlay-foreign"))
+        assertNull(t6.onCapsuleState("recording", "uuid-overlay-foreign"))
+        assertEquals(0L, t6.activeSessionId())
     }
 
     @Test

@@ -227,6 +227,22 @@ class OpenLessDockBridgeStateTracker {
         retireNativeUuid(cleanUuid)
     }
 
+    fun emitTerminalIdleForNativeUuid(nativeSessionUuid: String?): Pair<String, Long>? {
+        val cleanUuid = nativeSessionUuid?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (activeNumericSessionId > 0L &&
+            !activeSessionOwnedByDock &&
+            activeNativeSessionUuid == cleanUuid
+        ) {
+            val id = activeNumericSessionId
+            clearActiveSession()
+            return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, id)
+        }
+        if (activeNativeSessionUuid != cleanUuid) {
+            retireNativeUuid(cleanUuid)
+        }
+        return null
+    }
+
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean {
         if (incomingSessionId <= 0L || incomingSessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) {
             return false
@@ -543,10 +559,18 @@ object OpenLessDockBridge {
         synchronized(lock) { tracker.retireNativeSessionUuid(nativeSessionUuid) }
     }
 
+    fun emitTerminalIdleForNativeUuid(context: Context, nativeSessionUuid: String?) {
+        attach(context)
+        val emission = synchronized(lock) { tracker.emitTerminalIdleForNativeUuid(nativeSessionUuid) } ?: return
+        deliverStateToDock(context.applicationContext, emission.first, emission.second)
+    }
+
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean =
         synchronized(lock) { tracker.matchesStopOrCancelSession(incomingSessionId) }
 
     fun isSessionActive(): Boolean = synchronized(lock) { tracker.isRecordingOrProcessing() }
+
+    fun isDockOwnedSession(): Boolean = synchronized(lock) { tracker.isDockOwnedSession() }
 
     fun isForeignMirroredSession(sessionId: Long = 0L): Boolean =
         synchronized(lock) { tracker.isForeignMirroredSession(sessionId) }
@@ -788,9 +812,8 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     Log.i(TAG, "Ignored idle session-bound DOCK_POLISH session=$sessionId")
                     return
                 }
-                val willStartRecording = action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
-                    (!OpenLessDockBridge.isSessionActive() &&
-                        (action != OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH || sessionId == 0L))
+                val willStartRecording = !OpenLessDockBridge.isSessionActive() &&
+                    (action != OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH || sessionId == 0L)
                 if (willStartRecording &&
                     appCtx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
                 ) {
