@@ -18,6 +18,13 @@ const PERMISSIONS = [
   'com.openless.dock.permission.DOCK_BRIDGE',
 ];
 
+const PERMISSION_DEFINITIONS = [
+  {
+    name: 'com.openless.dock.permission.DOCK_BRIDGE',
+    protectionLevel: 'signature',
+  },
+];
+
 const QUERY_PACKAGES = [
   'com.openless.dock',
 ];
@@ -141,6 +148,32 @@ function permissionExists(manifestXml, permissionName) {
   return new RegExp(`<uses-permission[^>]*android:name="${escaped}"[^>]*\\/?>`).test(manifestXml);
 }
 
+function mergePermissionDefinitions(manifestXml) {
+  let content = manifestXml;
+  let changed = false;
+  for (const { name, protectionLevel } of PERMISSION_DEFINITIONS) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tagRe = new RegExp(`<permission\\b[^>]*android:name="${escaped}"[^>]*\\/>`);
+    const canonical = `    <permission android:name="${name}" android:protectionLevel="${protectionLevel}" />`;
+    const match = content.match(tagRe);
+    if (match) {
+      if (match[0].includes(`android:protectionLevel="${protectionLevel}"`)) {
+        continue;
+      }
+      content = content.replace(tagRe, canonical.trim());
+      changed = true;
+      continue;
+    }
+    const applicationIdx = content.indexOf('<application');
+    if (applicationIdx === -1) {
+      throw new Error('Target manifest is missing <application>');
+    }
+    content = `${content.slice(0, applicationIdx)}${canonical}\n${content.slice(applicationIdx)}`;
+    changed = true;
+  }
+  return { content, changed };
+}
+
 function mergePermissions(manifestXml) {
   let content = manifestXml;
   let changed = false;
@@ -202,15 +235,37 @@ function snippetExists(manifestXml, marker) {
 function mergeApplicationChildren(manifestXml) {
   let content = manifestXml;
   let changed = false;
-  const closingIdx = content.indexOf('</application>');
-  if (closingIdx === -1) {
-    throw new Error('Target manifest is missing </application>');
-  }
 
   for (const snippet of SERVICE_SNIPPETS) {
     const marker = snippet.match(/android:name="([^"]+)"/)?.[1];
-    if (!marker || snippetExists(content, marker)) {
+    if (!marker) {
       continue;
+    }
+    if (marker === '.OpenLessDockBridgeReceiver' && snippetExists(content, marker)) {
+      const receiverRe =
+        /<receiver\b[^>]*android:name="\.OpenLessDockBridgeReceiver"[^>]*(?:\/>|>[\s\S]*?<\/receiver>)/;
+      const existing = content.match(receiverRe)?.[0];
+      const hasProtection =
+        existing &&
+        existing.includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"') &&
+        existing.includes('android:exported="true"') &&
+        existing.includes('com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
+        existing.includes('com.openless.app.action.DOCK_START_DICTATION') &&
+        existing.includes('com.openless.app.action.DOCK_STOP_DICTATION') &&
+        existing.includes('com.openless.app.action.DOCK_CANCEL_DICTATION') &&
+        existing.includes('com.openless.app.action.DOCK_VOICE_POLISH');
+      if (!hasProtection && existing) {
+        content = content.replace(receiverRe, snippet);
+        changed = true;
+      }
+      continue;
+    }
+    if (snippetExists(content, marker)) {
+      continue;
+    }
+    const closingIdx = content.indexOf('</application>');
+    if (closingIdx === -1) {
+      throw new Error('Target manifest is missing </application>');
     }
     content = `${content.slice(0, closingIdx)}        ${snippet}\n${content.slice(closingIdx)}`;
     changed = true;
@@ -276,6 +331,7 @@ function main() {
   let changed = false;
 
   for (const step of [
+    mergePermissionDefinitions,
     mergePermissions,
     mergeQueries,
     ensureApplicationName,

@@ -1,7 +1,9 @@
 package com.openless.app
 
+import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,6 +22,7 @@ class OpenLessDockBridgeTest {
         assertEquals("com.openless.dock.action.OPENLESS_STATE_CHANGED", OpenLessDockBridgeProtocol.ACTION_STATE_CHANGED)
         assertEquals("state", OpenLessDockBridgeProtocol.EXTRA_STATE)
         assertEquals("sessionId", OpenLessDockBridgeProtocol.EXTRA_SESSION_ID)
+        assertEquals(OpenLessDockBridgeProtocol.STATE_PROCESSING, OpenLessDockBridgeProtocol.mapCapsuleState("processing"))
 
         assertTrue(OpenLessDockBridgeProtocol.isValidCommandSessionId(OpenLessDockBridgeProtocol.ACTION_DOCK_START, 1L))
         assertFalse(OpenLessDockBridgeProtocol.isValidCommandSessionId(OpenLessDockBridgeProtocol.ACTION_DOCK_START, 0L))
@@ -40,7 +43,6 @@ class OpenLessDockBridgeTest {
         val myUid = 10200
         val dockUid = 10205
 
-        // Squatted permission (not owned by com.openless.dock) is ALWAYS rejected
         assertFalse(
             OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = 34,
@@ -51,7 +53,6 @@ class OpenLessDockBridgeTest {
                 bridgePermissionOwnedByDock = false,
             ),
         )
-        // Signature mismatch is ALWAYS rejected
         assertFalse(
             OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = 34,
@@ -62,7 +63,6 @@ class OpenLessDockBridgeTest {
                 bridgePermissionOwnedByDock = true,
             ),
         )
-        // API 34+ unknown UID (-1) is strictly rejected
         assertFalse(
             OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = 34,
@@ -73,7 +73,6 @@ class OpenLessDockBridgeTest {
                 bridgePermissionOwnedByDock = true,
             ),
         )
-        // API 34+ spoofed package is rejected even if signature/permission match
         assertFalse(
             OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = 34,
@@ -84,7 +83,6 @@ class OpenLessDockBridgeTest {
                 bridgePermissionOwnedByDock = true,
             ),
         )
-        // API 34+ verified Dock package passes
         assertTrue(
             OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = 34,
@@ -95,7 +93,6 @@ class OpenLessDockBridgeTest {
                 bridgePermissionOwnedByDock = true,
             ),
         )
-        // Pre-API 34 passes when BOTH signature match and Dock-owned signature permission hold
         assertTrue(
             OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = 33,
@@ -112,33 +109,95 @@ class OpenLessDockBridgeTest {
     fun stateTrackerPreservesDockSessionIdDeduplicatesFramesAndIsolatesStaleStops() {
         val tracker = OpenLessDockBridgeStateTracker()
 
-        // Dock initiates session 7
         assertEquals(7L, tracker.beginDockSession(7L))
         assertTrue(tracker.isRecordingOrProcessing())
+        assertTrue(tracker.isDockOwnedSession())
+        assertFalse(tracker.isForeignMirroredSession(7L))
 
-        // First recording frame emits ("recording", 7); repeated 30 Hz level frames are suppressed
         assertEquals("recording" to 7L, tracker.onCapsuleState("recording", "uuid-a"))
         assertNull(tracker.onCapsuleState("recording", "uuid-a"))
         assertNull(tracker.onCapsuleState("starting", "uuid-a"))
 
-        // Stale STOP/CANCEL targeting older session 6 is rejected while session 7 is active
         assertFalse(tracker.matchesStopOrCancelSession(6L))
         assertTrue(tracker.matchesStopOrCancelSession(7L))
 
-        // Transition to processing suppresses late recording meter frames
-        assertEquals("processing" to 7L, tracker.onCapsuleState("transcribing", "uuid-a"))
+        // Explicit processing phase emission preserves session ID and advances phase rank
+        assertEquals("processing" to 7L, tracker.emitPhaseForSession("processing", 7L))
+        assertEquals("processing", tracker.currentPhaseState())
         assertNull(tracker.onCapsuleState("polishing", "uuid-a"))
         assertNull(tracker.onCapsuleState("recording", "uuid-a"))
 
-        // Terminal done emits ("idle", 7) once and clears active session
         assertEquals("idle" to 7L, tracker.onCapsuleState("done", "uuid-a"))
         assertNull(tracker.onCapsuleState("idle", "uuid-a"))
         assertFalse(tracker.isRecordingOrProcessing())
 
-        // OpenLess-initiated dictation allocates strictly monotonic numeric ID > 7 (8L)
+        // OpenLess-initiated dictation allocates strictly monotonic numeric ID > 7 (8L) and is foreign-mirrored
         assertEquals("recording" to 8L, tracker.onCapsuleState("recording", "uuid-b"))
+        assertTrue(tracker.isForeignMirroredSession(8L))
         assertEquals("processing" to 8L, tracker.onCapsuleState("transcribing", "uuid-b"))
         assertEquals("idle" to 8L, tracker.onCapsuleState("cancelled", "uuid-b"))
         assertEquals(0L, tracker.activeSessionId())
+    }
+
+    @Test
+    fun retiredNativeUuidCannotResurrectOrReplaceActiveSession() {
+        val tracker = OpenLessDockBridgeStateTracker()
+        assertEquals("recording" to 1L, tracker.onCapsuleState("recording", "uuid-a"))
+        assertEquals("idle" to 1L, tracker.onCapsuleState("done", "uuid-a"))
+        assertEquals("recording" to 2L, tracker.onCapsuleState("recording", "uuid-b"))
+
+        // Delayed frame for retired uuid-a must be dropped without displacing uuid-b
+        assertNull(tracker.onCapsuleState("recording", "uuid-a"))
+        assertEquals(2L, tracker.activeSessionId())
+        assertTrue(tracker.matchesStopOrCancelSession(2L))
+    }
+
+    @Test
+    fun terminalIdleForOtherSessionDoesNotClearActiveSession() {
+        val tracker = OpenLessDockBridgeStateTracker()
+        assertEquals(8L, tracker.beginDockSession(8L))
+        assertEquals("recording" to 8L, tracker.emitPhaseForSession("recording", 8L))
+
+        // Reporting idle for older session 7 must NOT clear active session 8
+        assertEquals("idle" to 7L, tracker.emitTerminalIdle(7L))
+        assertEquals(8L, tracker.activeSessionId())
+        assertTrue(tracker.isRecordingOrProcessing())
+        assertFalse(tracker.matchesStopOrCancelSession(7L))
+        assertTrue(tracker.matchesStopOrCancelSession(8L))
+    }
+
+    @Test
+    fun immediateCancelBeforeQueuedStartRecordsAbortTombstone() {
+        val tracker = OpenLessDockBridgeStateTracker()
+        assertEquals(7L, tracker.reserveDockStart(7L))
+        assertTrue(tracker.isPendingStartReservation(7L))
+
+        // CANCEL arrives in receiver before OpenLessOverlayService runs queued START(7)
+        assertTrue(tracker.markPendingStartAborted(7L))
+        assertFalse(tracker.isRecordingOrProcessing())
+        assertTrue(tracker.consumeAbortedStart(7L))
+        assertFalse(tracker.consumeAbortedStart(7L))
+    }
+
+    @Test
+    fun overlayProducerBindingAllowsRetryAfterRejectedTermination() {
+        var req = 0L
+        val owner = CaptureProducerOwner(CaptureProducerSource.OVERLAY, generation = 1L, targetEpoch = 1L)
+        val binding = OverlayProducerBinding(owner) { ++req }
+        val start = binding.start()
+        assertNotNull(start)
+        val uuid = UUID.randomUUID().toString()
+        assertNull(binding.started(start!!.requestId, uuid))
+
+        val firstCancel = binding.end(cancel = true)
+        assertNotNull(firstCancel)
+        // Simulate native bounded command queue rejecting cancel delivery
+        assertTrue(binding.endDeliveryFailed(firstCancel!!.requestId, firstCancel.action))
+        assertFalse(binding.ending)
+
+        // Subsequent retry must be emitted instead of permanently suppressed
+        val retryCancel = binding.end(cancel = true)
+        assertNotNull(retryCancel)
+        assertEquals("cancel", retryCancel!!.action)
     }
 }

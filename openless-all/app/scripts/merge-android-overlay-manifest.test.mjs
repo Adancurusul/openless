@@ -34,6 +34,12 @@ try {
     assert.equal(run(), first);
     assert.ok(first.includes(other), 'unrelated filter must survive');
     assert.ok(
+      first.includes(
+        '<permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="signature" />',
+      ),
+      'dock bridge signature permission definition must be merged',
+    );
+    assert.ok(
       first.includes('android:name="com.openless.dock.permission.DOCK_BRIDGE"'),
       'dock bridge permission must be merged',
     );
@@ -59,6 +65,29 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
     assert.equal(parsed.status, 0, parsed.stderr);
     assert.deepEqual(JSON.parse(parsed.stdout), ['.OpenLessBackendWarmupActivity']);
   }
+
+  // Pre-existing unprotected receiver and non-signature permission must be upgraded
+  writeFileSync(
+    manifest,
+    `<manifest xmlns:android="http://schemas.android.com/apk/res/android"><permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="normal" /><application><receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" /><activity android:name=".MainActivity" android:exported="true">${filter}</activity></application></manifest>`,
+  );
+  const upgradedRes = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  assert.equal(upgradedRes.status, 0, upgradedRes.stderr);
+  const upgraded = readFileSync(manifest, 'utf8');
+  assert.ok(
+    upgraded.includes(
+      '<permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="signature" />',
+    ),
+    'non-signature DOCK_BRIDGE permission must be upgraded to signature',
+  );
+  assert.ok(
+    upgraded.includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"'),
+    'pre-existing bare OpenLessDockBridgeReceiver must be replaced with signature-protected receiver',
+  );
+  assert.ok(
+    upgraded.includes('com.openless.app.action.DOCK_CANCEL_DICTATION'),
+    'upgraded OpenLessDockBridgeReceiver must include all dock intent actions',
+  );
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }

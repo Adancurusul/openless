@@ -88,6 +88,15 @@ internal class OverlayProducerBinding(val owner: CaptureProducerOwner, private v
 
     fun rejected(request: Long): Boolean = if (sessionId == null) terminal(request, null) else false
 
+    fun endDeliveryFailed(request: Long, action: String): Boolean {
+        if (revoked || !active || request != requestId) return false
+        if (pendingEnd?.action != action) return false
+        ending = false
+        endSent = false
+        pendingEnd = null
+        return true
+    }
+
     fun classify(session: String?): Frame = when {
         revoked || session == null || !canonical(session) || retired.contains(session) -> Frame.IGNORE
         active && sessionId == session -> Frame.OWN

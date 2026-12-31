@@ -56,7 +56,7 @@ object OpenLessDockBridgeProtocol {
 
     fun mapCapsuleState(rawState: String?): String? = when (rawState?.trim()?.lowercase()) {
         "starting", "recording" -> STATE_RECORDING
-        "transcribing", "polishing" -> STATE_PROCESSING
+        "processing", "transcribing", "polishing" -> STATE_PROCESSING
         "done", "idle", "cancelled", "error" -> STATE_IDLE
         else -> null
     }
@@ -85,23 +85,43 @@ object OpenLessDockBridgeAuth {
 }
 
 /**
- * Pure session-ID & phase deduplication state machine for OpenLess -> Dock state mirroring:
+ * Pure session-ID, ownership, and phase deduplication state machine for OpenLess -> Dock mirroring:
  * - Preserves Dock-originated sessionId across recording -> processing -> idle.
+ * - Synchronously reserves pending START sessions before service dispatch and records immediate
+ *   STOP/CANCEL tombstones so queued START intents never start recording after cancellation.
  * - Allocates strictly increasing numeric sessionIds (> 0) for sessions started inside OpenLess.
- * - Deduplicates repeated 30 Hz audio-level recording frames and suppresses backward phase regressions.
- * - Rejects stale STOP/CANCEL commands targeting an older session once a newer session is active.
+ * - Retires completed native session UUIDs (bounded LRU) so delayed meter frames never resurrect
+ *   an older session or evict a newer active session.
+ * - Tracks Dock-owned vs foreign mirrored sessions and never clears an active session when a
+ *   terminal idle notification targets a different sessionId.
  */
 class OpenLessDockBridgeStateTracker {
     private var watermark: Long = 0L
     private var activeNumericSessionId: Long = 0L
     private var activeNativeSessionUuid: String? = null
     private var activePhaseRank: Int = 0 // 0=none, 1=recording, 2=processing, 3=idle
+    private var activeSessionOwnedByDock: Boolean = false
+    private var activeSessionReservedForStart: Boolean = false
     private var lastEmittedState: String? = null
     private var lastEmittedSessionId: Long = 0L
+    private val retiredNativeUuids = LinkedHashSet<String>()
+    private val abortedStartSessions = LinkedHashSet<Long>()
 
     fun activeSessionId(): Long = activeNumericSessionId
 
     fun isRecordingOrProcessing(): Boolean = activeNumericSessionId > 0L && activePhaseRank in 1..2
+
+    fun isDockOwnedSession(): Boolean = activeNumericSessionId > 0L && activeSessionOwnedByDock
+
+    fun isForeignMirroredSession(sessionId: Long = 0L): Boolean =
+        activeNumericSessionId > 0L &&
+            !activeSessionOwnedByDock &&
+            (sessionId <= 0L || activeNumericSessionId == sessionId)
+
+    fun isPendingStartReservation(sessionId: Long): Boolean =
+        activeSessionReservedForStart &&
+            activeNumericSessionId > 0L &&
+            (sessionId <= 0L || activeNumericSessionId == sessionId)
 
     fun currentPhaseState(): String = when (activePhaseRank) {
         1 -> OpenLessDockBridgeProtocol.STATE_RECORDING
@@ -109,16 +129,54 @@ class OpenLessDockBridgeStateTracker {
         else -> OpenLessDockBridgeProtocol.STATE_IDLE
     }
 
-    fun beginDockSession(dockSessionId: Long): Long {
-        val id = if (dockSessionId in 1L until OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) {
-            if (dockSessionId > watermark) watermark = dockSessionId
-            dockSessionId
-        } else {
-            allocateNextId()
-        }
+    fun reserveDockStart(dockSessionId: Long): Long {
+        val id = normalizeDockSessionId(dockSessionId)
+        abortedStartSessions.remove(id)
+        activeNativeSessionUuid?.let { retireNativeUuid(it) }
         activeNumericSessionId = id
         activeNativeSessionUuid = null
         activePhaseRank = 1
+        activeSessionOwnedByDock = true
+        activeSessionReservedForStart = true
+        return id
+    }
+
+    fun abortPendingDockStart(sessionId: Long) {
+        if (activeSessionReservedForStart &&
+            activeNumericSessionId > 0L &&
+            (sessionId <= 0L || activeNumericSessionId == sessionId)
+        ) {
+            clearActiveSession()
+        }
+    }
+
+    fun markPendingStartAborted(sessionId: Long): Boolean {
+        if (!isPendingStartReservation(sessionId)) return false
+        val targetId = activeNumericSessionId
+        recordAbortedStart(targetId)
+        clearActiveSession()
+        return true
+    }
+
+    fun consumeAbortedStart(sessionId: Long): Boolean =
+        sessionId > 0L && abortedStartSessions.remove(sessionId)
+
+    fun beginDockSession(dockSessionId: Long): Long {
+        if (activeNumericSessionId > 0L &&
+            activeSessionOwnedByDock &&
+            (dockSessionId <= 0L || activeNumericSessionId == dockSessionId)
+        ) {
+            activeSessionReservedForStart = false
+            return activeNumericSessionId
+        }
+        val id = normalizeDockSessionId(dockSessionId)
+        abortedStartSessions.remove(id)
+        activeNativeSessionUuid?.let { retireNativeUuid(it) }
+        activeNumericSessionId = id
+        activeNativeSessionUuid = null
+        activePhaseRank = 1
+        activeSessionOwnedByDock = true
+        activeSessionReservedForStart = false
         return id
     }
 
@@ -135,24 +193,35 @@ class OpenLessDockBridgeStateTracker {
         val rank = phaseRankOf(mapped)
         val cleanUuid = nativeSessionUuid?.trim()?.takeIf { it.isNotEmpty() }
 
+        if (cleanUuid != null && retiredNativeUuids.contains(cleanUuid)) {
+            return null
+        }
+
         if (activeNumericSessionId == 0L) {
             if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
+                if (cleanUuid != null) retireNativeUuid(cleanUuid)
                 return null
             }
             activeNumericSessionId = allocateNextId()
             activeNativeSessionUuid = cleanUuid
             activePhaseRank = rank
+            activeSessionOwnedByDock = false
+            activeSessionReservedForStart = false
             return recordEmission(mapped, activeNumericSessionId)
         }
 
-        // Native session UUID changed to a brand-new recording session: advance monotonic ID.
+        // Native session UUID changed to a brand-new recording session: retire old UUID and advance ID.
         if (cleanUuid != null && activeNativeSessionUuid != null && cleanUuid != activeNativeSessionUuid) {
             if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
+                retireNativeUuid(cleanUuid)
                 return null
             }
+            retireNativeUuid(activeNativeSessionUuid)
             activeNumericSessionId = allocateNextId()
             activeNativeSessionUuid = cleanUuid
             activePhaseRank = rank
+            activeSessionOwnedByDock = false
+            activeSessionReservedForStart = false
             return recordEmission(mapped, activeNumericSessionId)
         }
         if (cleanUuid != null && activeNativeSessionUuid == null) {
@@ -166,6 +235,7 @@ class OpenLessDockBridgeStateTracker {
 
         val sessionId = activeNumericSessionId
         activePhaseRank = rank
+        activeSessionReservedForStart = false
         val emission = recordEmission(mapped, sessionId)
         if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
             clearActiveSession()
@@ -173,19 +243,51 @@ class OpenLessDockBridgeStateTracker {
         return emission
     }
 
-    fun emitTerminalIdle(requestedSessionId: Long): Pair<String, Long>? {
-        val sessionId = when {
-            activeNumericSessionId > 0L && (requestedSessionId <= 0L || requestedSessionId == activeNumericSessionId) ->
-                activeNumericSessionId
-            requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID -> {
-                if (requestedSessionId > watermark) watermark = requestedSessionId
-                requestedSessionId
-            }
-            else -> return null
+    fun emitPhaseForSession(rawState: String?, requestedSessionId: Long): Pair<String, Long>? {
+        val mapped = OpenLessDockBridgeProtocol.mapCapsuleState(rawState) ?: return null
+        if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
+            return emitTerminalIdle(requestedSessionId)
         }
-        clearActiveSession()
-        return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, sessionId)
+        if (activeNumericSessionId <= 0L) return null
+        if (requestedSessionId > 0L && requestedSessionId != activeNumericSessionId) return null
+        val rank = phaseRankOf(mapped)
+        if (rank < activePhaseRank) return null
+        activePhaseRank = rank
+        activeSessionReservedForStart = false
+        return recordEmission(mapped, activeNumericSessionId)
     }
+
+    fun forceCurrentPhaseSnapshot(): Pair<String, Long>? {
+        if (activeNumericSessionId <= 0L || activePhaseRank !in 1..2) return null
+        val state = currentPhaseState()
+        lastEmittedState = state
+        lastEmittedSessionId = activeNumericSessionId
+        return state to activeNumericSessionId
+    }
+
+    fun emitTerminalIdle(requestedSessionId: Long): Pair<String, Long>? {
+        if (activeNumericSessionId > 0L &&
+            (requestedSessionId <= 0L || requestedSessionId == activeNumericSessionId)
+        ) {
+            val id = activeNumericSessionId
+            clearActiveSession()
+            return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, id)
+        }
+        if (requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
+            if (requestedSessionId > watermark) watermark = requestedSessionId
+            // Never clear an unrelated active session when reporting terminal idle for an older ID.
+            return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, requestedSessionId)
+        }
+        return null
+    }
+
+    private fun normalizeDockSessionId(dockSessionId: Long): Long =
+        if (dockSessionId in 1L until OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) {
+            if (dockSessionId > watermark) watermark = dockSessionId
+            dockSessionId
+        } else {
+            allocateNextId()
+        }
 
     private fun allocateNextId(): Long {
         val next = watermark + 1L
@@ -196,10 +298,29 @@ class OpenLessDockBridgeStateTracker {
         return next
     }
 
+    private fun retireNativeUuid(uuid: String?) {
+        if (uuid.isNullOrEmpty()) return
+        retiredNativeUuids.add(uuid)
+        if (retiredNativeUuids.size > MAX_RETIRED_IDS) {
+            retiredNativeUuids.remove(retiredNativeUuids.first())
+        }
+    }
+
+    private fun recordAbortedStart(sessionId: Long) {
+        if (sessionId <= 0L) return
+        abortedStartSessions.add(sessionId)
+        if (abortedStartSessions.size > MAX_RETIRED_IDS) {
+            abortedStartSessions.remove(abortedStartSessions.first())
+        }
+    }
+
     private fun clearActiveSession() {
+        retireNativeUuid(activeNativeSessionUuid)
         activeNumericSessionId = 0L
         activeNativeSessionUuid = null
         activePhaseRank = 0
+        activeSessionOwnedByDock = false
+        activeSessionReservedForStart = false
     }
 
     private fun recordEmission(state: String, sessionId: Long): Pair<String, Long>? {
@@ -215,6 +336,10 @@ class OpenLessDockBridgeStateTracker {
         OpenLessDockBridgeProtocol.STATE_RECORDING -> 1
         OpenLessDockBridgeProtocol.STATE_PROCESSING -> 2
         else -> 3
+    }
+
+    companion object {
+        private const val MAX_RETIRED_IDS = 64
     }
 }
 
@@ -254,6 +379,24 @@ object OpenLessDockBridge {
         }
     }
 
+    fun reserveDockStart(context: Context, dockSessionId: Long): Long {
+        attach(context)
+        return synchronized(lock) { tracker.reserveDockStart(dockSessionId) }
+    }
+
+    fun abortPendingDockStart(sessionId: Long) {
+        synchronized(lock) { tracker.abortPendingDockStart(sessionId) }
+    }
+
+    fun isPendingStartReservation(sessionId: Long): Boolean =
+        synchronized(lock) { tracker.isPendingStartReservation(sessionId) }
+
+    fun markPendingStartAborted(sessionId: Long): Boolean =
+        synchronized(lock) { tracker.markPendingStartAborted(sessionId) }
+
+    fun consumeAbortedStart(sessionId: Long): Boolean =
+        synchronized(lock) { tracker.consumeAbortedStart(sessionId) }
+
     fun beginDockSession(context: Context, dockSessionId: Long): Long {
         attach(context)
         return synchronized(lock) { tracker.beginDockSession(dockSessionId) }
@@ -264,6 +407,9 @@ object OpenLessDockBridge {
 
     fun isSessionActive(): Boolean = synchronized(lock) { tracker.isRecordingOrProcessing() }
 
+    fun isForeignMirroredSession(sessionId: Long = 0L): Boolean =
+        synchronized(lock) { tracker.isForeignMirroredSession(sessionId) }
+
     fun currentPhaseState(): String = synchronized(lock) { tracker.currentPhaseState() }
 
     fun activeSessionId(): Long = synchronized(lock) { tracker.activeSessionId() }
@@ -271,13 +417,15 @@ object OpenLessDockBridge {
     fun emitStateForSession(context: Context, state: String, sessionId: Long) {
         attach(context)
         val emission = synchronized(lock) {
-            if (state == OpenLessDockBridgeProtocol.STATE_IDLE) {
-                tracker.emitTerminalIdle(sessionId)
-            } else {
-                tracker.onCapsuleState(state, null)
-            }
+            tracker.emitPhaseForSession(state, sessionId)
         } ?: return
         broadcastStateToDock(context.applicationContext, emission.first, emission.second)
+    }
+
+    fun reemitCurrentPhase(context: Context) {
+        attach(context)
+        val snapshot = synchronized(lock) { tracker.forceCurrentPhaseSnapshot() } ?: return
+        broadcastStateToDock(context.applicationContext, snapshot.first, snapshot.second)
     }
 
     fun emitTerminalIdleForSession(context: Context, sessionId: Long) {
@@ -296,6 +444,10 @@ object OpenLessDockBridge {
         return signatureMatched && isDockBridgePermissionOwnedByDock(context)
     }
 
+    /**
+     * Verifies DOCK_BRIDGE is a signature-level permission defined either by OpenLess itself or by
+     * com.openless.dock (supporting both install orders while rejecting any third-party squatter).
+     */
     fun isDockBridgePermissionOwnedByDock(context: Context): Boolean = runCatching {
         val info = context.packageManager.getPermissionInfo(
             OpenLessDockBridgeProtocol.PERMISSION_DOCK_BRIDGE,
@@ -303,8 +455,9 @@ object OpenLessDockBridge {
         )
         @Suppress("DEPRECATION")
         val baseProtection = info.protectionLevel and PermissionInfo.PROTECTION_MASK_BASE
-        info.packageName == OpenLessDockBridgeProtocol.DOCK_PACKAGE &&
-            baseProtection == PermissionInfo.PROTECTION_SIGNATURE
+        val trustedDefiner = info.packageName == OpenLessDockBridgeProtocol.DOCK_PACKAGE ||
+            info.packageName == context.packageName
+        trustedDefiner && baseProtection == PermissionInfo.PROTECTION_SIGNATURE
     }.getOrDefault(false)
 
     private fun broadcastStateToDock(context: Context, state: String, sessionId: Long) {
@@ -344,7 +497,7 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             pm.checkSignatures(appCtx.packageName, OpenLessDockBridgeProtocol.DOCK_PACKAGE) ==
                 PackageManager.SIGNATURE_MATCH
         }.getOrDefault(false)
-        val permOwnedByDock = OpenLessDockBridge.isDockBridgePermissionOwnedByDock(appCtx)
+        val permOwnedByTrustedPeer = OpenLessDockBridge.isDockBridgePermissionOwnedByDock(appCtx)
         val (senderUid, senderPkg) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching { sentFromUid to sentFromPackage }.getOrElse { -1 to null }
         } else {
@@ -357,7 +510,7 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                 sentFromPackage = senderPkg,
                 myUid = Process.myUid(),
                 dockSignatureMatched = signatureMatched,
-                bridgePermissionOwnedByDock = permOwnedByDock,
+                bridgePermissionOwnedByDock = permOwnedByTrustedPeer,
             )
         ) {
             Log.w(TAG, "Rejected unauthorized dock bridge action=$action senderUid=$senderUid pkg=$senderPkg")
@@ -372,6 +525,7 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
 
         OpenLessDockBridge.attach(appCtx)
         Log.i(TAG, "Accepted dock bridge action=$action session=$sessionId senderUid=$senderUid pkg=$senderPkg")
+        val isNativeHost = appCtx is OpenLessProducerCaptureOwner
 
         when (action) {
             OpenLessDockBridgeProtocol.ACTION_DOCK_STOP,
@@ -379,6 +533,18 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             -> {
                 if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
                     // Stale session target; acknowledge cleanly without disturbing newer session.
+                    resultCode = Activity.RESULT_OK
+                    return
+                }
+                if (isNativeHost && OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+                    // Native IME owns this capture lease; overlay cannot stop it—never falsely emit idle.
+                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
+                    Log.i(TAG, "Refused $action for foreign mirrored native session=$sessionId")
+                    return
+                }
+                if (OpenLessDockBridge.markPendingStartAborted(sessionId)) {
+                    // Queued START(sessionId) has not executed yet; tombstone prevents mic start.
+                    OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
                     resultCode = Activity.RESULT_OK
                     return
                 }
@@ -405,18 +571,19 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     OpenLessDockBridge.isSessionActive() &&
                     OpenLessDockBridge.activeSessionId() != sessionId
                 ) {
-                    val activeId = OpenLessDockBridge.activeSessionId()
-                    if (activeId > 0L) {
-                        OpenLessDockBridge.emitStateForSession(
-                            appCtx,
-                            OpenLessDockBridge.currentPhaseState(),
-                            activeId,
-                        )
-                    }
+                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
                     Log.i(
                         TAG,
-                        "Ignored competing DOCK_START session=$sessionId while activeSession=$activeId",
+                        "Ignored competing DOCK_START session=$sessionId while activeSession=${OpenLessDockBridge.activeSessionId()}",
                     )
+                    return
+                }
+                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE &&
+                    isNativeHost &&
+                    OpenLessDockBridge.isForeignMirroredSession(OpenLessDockBridge.activeSessionId())
+                ) {
+                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
+                    Log.i(TAG, "Refused DOCK_TOGGLE for foreign mirrored native session")
                     return
                 }
                 val willStartRecording = action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
@@ -437,8 +604,16 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH -> OpenLessOverlayService.ACTION_DOCK_POLISH
                     else -> OpenLessOverlayService.ACTION_DOCK_TOGGLE
                 }
-                if (dispatchToOverlayService(appCtx, serviceAction, sessionId, allowForegroundFallback = willStartRecording)) {
+                val reservedSessionId = if (willStartRecording && !OpenLessDockBridge.isSessionActive()) {
+                    OpenLessDockBridge.reserveDockStart(appCtx, sessionId)
+                } else {
+                    0L
+                }
+                val effectiveSessionId = if (reservedSessionId > 0L) reservedSessionId else sessionId
+                if (dispatchToOverlayService(appCtx, serviceAction, effectiveSessionId, allowForegroundFallback = willStartRecording)) {
                     resultCode = Activity.RESULT_OK
+                } else if (reservedSessionId > 0L) {
+                    OpenLessDockBridge.abortPendingDockStart(reservedSessionId)
                 }
             }
         }
