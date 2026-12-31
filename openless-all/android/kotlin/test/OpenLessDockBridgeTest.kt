@@ -198,10 +198,31 @@ class OpenLessDockBridgeTest {
         assertTrue(tracker.consumeAbortedStart(7L))
         assertTrue(tracker.consumeAbortedStart(7L))
 
-        // Terminating a live Dock session also tombstones that ID against queued POLISH/START replay
+        // Terminating a live Dock session also tombstones that ID against queued POLISH/START/TOGGLE replay
         assertEquals(9L, tracker.beginDockSession(9L))
         assertEquals("idle" to 9L, tracker.emitTerminalIdle(9L))
         assertTrue(tracker.isStartAborted(9L))
+        // Even reserveDockStart must never erase an existing tombstone
+        tracker.reserveDockStart(9L)
+        assertTrue(tracker.isStartAborted(9L))
+    }
+
+    @Test
+    fun uncorrelatedTerminalCapsuleFramesNeverClearLiveDockSession() {
+        val tracker = OpenLessDockBridgeStateTracker()
+        assertEquals(12L, tracker.beginDockSession(12L))
+        // Delayed idle from an unrelated prior UUID before session 12's own frame must be dropped
+        assertNull(tracker.onCapsuleState("idle", "uuid-unrelated"))
+        assertEquals(12L, tracker.activeSessionId())
+        assertTrue(tracker.isDockOwnedSession())
+
+        // Once bound to canonical native UUID, UUID-less terminal frames must not clear session 12
+        tracker.bindNativeSessionUuid(12L, "uuid-live-12")
+        assertNull(tracker.onCapsuleState("idle", null))
+        assertEquals(12L, tracker.activeSessionId())
+        // Matching UUID terminal frame cleanly finishes session 12
+        assertEquals("idle" to 12L, tracker.onCapsuleState("done", "uuid-live-12"))
+        assertEquals(0L, tracker.activeSessionId())
     }
 
     @Test

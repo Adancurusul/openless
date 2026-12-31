@@ -141,7 +141,6 @@ class OpenLessDockBridgeStateTracker {
 
     fun reserveDockStart(dockSessionId: Long): Long {
         val id = normalizeDockSessionId(dockSessionId)
-        abortedStartSessions.remove(id)
         activeNativeSessionUuid?.let { retireNativeUuid(it) }
         activeNumericSessionId = id
         activeNativeSessionUuid = null
@@ -182,7 +181,6 @@ class OpenLessDockBridgeStateTracker {
             return activeNumericSessionId
         }
         val id = normalizeDockSessionId(dockSessionId)
-        abortedStartSessions.remove(id)
         activeNativeSessionUuid?.let { retireNativeUuid(it) }
         activeNumericSessionId = id
         activeNativeSessionUuid = null
@@ -190,6 +188,17 @@ class OpenLessDockBridgeStateTracker {
         activeSessionOwnedByDock = true
         activeSessionReservedForStart = false
         return id
+    }
+
+    fun bindNativeSessionUuid(dockSessionId: Long, nativeSessionUuid: String?) {
+        val cleanUuid = nativeSessionUuid?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (activeNumericSessionId > 0L &&
+            activeNumericSessionId == dockSessionId &&
+            activeNativeSessionUuid == null &&
+            !retiredNativeUuids.contains(cleanUuid)
+        ) {
+            activeNativeSessionUuid = cleanUuid
+        }
     }
 
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean {
@@ -242,7 +251,15 @@ class OpenLessDockBridgeStateTracker {
             return recordEmission(mapped, activeNumericSessionId)
         }
         if (cleanUuid != null && activeNativeSessionUuid == null) {
+            if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
+                // Uncorrelated terminal frame from a different prior UUID must never adopt or clear a fresh Dock session.
+                retireNativeUuid(cleanUuid)
+                return null
+            }
             activeNativeSessionUuid = cleanUuid
+        } else if (cleanUuid == null && activeNativeSessionUuid != null) {
+            // Once bound to a canonical native UUID, ignore UUID-less frames so uncorrelated idle cannot clear it.
+            return null
         }
 
         // Enforce monotonic progression within the same session (suppress late audio-level meter frames).
@@ -428,6 +445,10 @@ object OpenLessDockBridge {
         return synchronized(lock) { tracker.beginDockSession(dockSessionId) }
     }
 
+    fun bindNativeSessionUuid(dockSessionId: Long, nativeSessionUuid: String?) {
+        synchronized(lock) { tracker.bindNativeSessionUuid(dockSessionId, nativeSessionUuid) }
+    }
+
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean =
         synchronized(lock) { tracker.matchesStopOrCancelSession(incomingSessionId) }
 
@@ -604,11 +625,7 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE,
             OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH,
             -> {
-                if ((action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
-                        action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH) &&
-                    sessionId > 0L &&
-                    OpenLessDockBridge.isStartAborted(sessionId)
-                ) {
+                if (sessionId > 0L && OpenLessDockBridge.isStartAborted(sessionId)) {
                     OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
                     return
                 }
@@ -665,8 +682,8 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                 }
                 val serviceAction = when {
                     action == OpenLessDockBridgeProtocol.ACTION_DOCK_START -> OpenLessOverlayService.ACTION_DOCK_START
-                    action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH -> OpenLessOverlayService.ACTION_DOCK_POLISH
                     willStartRecording -> OpenLessOverlayService.ACTION_DOCK_START
+                    action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH -> OpenLessOverlayService.ACTION_DOCK_POLISH
                     else -> OpenLessOverlayService.ACTION_DOCK_TOGGLE
                 }
                 val reservedSessionId = if (willStartRecording && !OpenLessDockBridge.isSessionActive()) {
@@ -700,8 +717,7 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             putExtra(OpenLessOverlayService.EXTRA_DOCK_SESSION_ID, sessionId)
         }
         return try {
-            context.startService(serviceIntent)
-            true
+            context.startService(serviceIntent) != null
         } catch (bgError: IllegalStateException) {
             // Native host (OpenLessProducerCaptureOwner) promotes FGS in MicrophoneCaptureService,
             // never inside OpenLessOverlayService; avoid startForegroundService() FGS timeout crash.
@@ -712,8 +728,7 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             } else {
                 runCatching {
                     serviceIntent.putExtra(OpenLessOverlayService.EXTRA_DOCK_FOREGROUND_START, true)
-                    context.startForegroundService(serviceIntent)
-                    true
+                    context.startForegroundService(serviceIntent) != null
                 }.onFailure { fgError ->
                     Log.w(TAG, "Foreground service start rejected for $serviceAction", fgError)
                 }.getOrDefault(false)

@@ -90,6 +90,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     private var swipeConsumed = false
     private var headlessDockOwned = false
     private var transientBridgeForegroundActive = false
+    private var latestStartId = 0
     private var nativeBindingDockSessionId = 0L
     private var legacyDockSessionId = 0L
     private var pendingNativeVoiceEdit = false
@@ -249,6 +250,9 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 setArmed(!binding.ending)
                 applyVisualState(if (binding.ending) OverlayVisualState.Processing else OverlayVisualState.Armed)
                 val boundDockId = nativeBindingDockSessionId
+                if (boundDockId > 0L) {
+                    OpenLessDockBridge.bindNativeSessionUuid(boundDockId, session)
+                }
                 if (!binding.ending && boundDockId > 0L) {
                     OpenLessDockBridge.emitStateForSession(
                         this,
@@ -306,7 +310,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     headlessDockOwned = false
                     revokeNativeRoot()
                     demoteTransientBridgeForegroundIfNeeded()
-                    stopSelf()
+                    stopSelf(latestStartId)
                 }
             }
         }
@@ -431,6 +435,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         Log.i(
             TAG,
             "onStartCommand action=${intent?.action} startId=$startId rootAttached=${rootView?.isAttachedToWindow}",
@@ -563,12 +568,12 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 val activeId = nativeBindingDockSessionId.takeIf { it > 0L }
                     ?: OpenLessDockBridge.activeSessionId().takeIf { it > 0L }
                     ?: sessionId
-                val state = if (activeBinding.ending) {
-                    OpenLessDockBridgeProtocol.STATE_PROCESSING
-                } else {
-                    OpenLessDockBridgeProtocol.STATE_RECORDING
+                if (activeBinding.ending) {
+                    OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, activeId)
+                } else if (activeBinding.sessionId != null) {
+                    // Only report STATE_RECORDING after native producer has confirmed capture start.
+                    OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_RECORDING, activeId)
                 }
-                OpenLessDockBridge.emitStateForSession(this, state, activeId)
                 demoteTransientBridgeForegroundIfNeeded()
                 return
             }
@@ -826,6 +831,14 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             }
             return
         }
+        if (sessionId > 0L && OpenLessDockBridge.isPendingStartReservation(sessionId)) {
+            handleDockBridgeStart(
+                sessionId = sessionId,
+                startId = startId,
+                foregroundStart = foregroundStart,
+            )
+            return
+        }
         if (sessionId > 0L && OpenLessDockBridge.isSessionActive() && OpenLessDockBridge.activeSessionId() != sessionId) {
             demoteTransientBridgeForegroundIfNeeded()
             return
@@ -880,7 +893,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         if (headlessDockOwned && rootView == null) {
             headlessDockOwned = false
             demoteFromRecordingForeground()
-            stopSelf()
+            stopSelf(latestStartId)
         }
     }
 
@@ -1669,6 +1682,11 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             true
         } catch (error: SecurityException) {
             Log.w(TAG, "microphone foreground service not allowed from current state", error)
+            showToast("系统限制后台录音，请在 OpenLess 内开始")
+            false
+        } catch (error: IllegalStateException) {
+            // Android 12+ ForegroundServiceStartNotAllowedException subclasses IllegalStateException.
+            Log.w(TAG, "microphone foreground service start blocked by background restriction", error)
             showToast("系统限制后台录音，请在 OpenLess 内开始")
             false
         }
