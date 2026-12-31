@@ -110,6 +110,8 @@ class OpenLessDockBridgeStateTracker {
     private val retiredNativeUuids = LinkedHashSet<String>()
     private val abortedStartSessions = LinkedHashSet<Long>()
     private var retiredSessionFloor: Long = 0L
+    private var retiredHighRangeStart: Long = 0L
+    private var retiredHighRangeEnd: Long = 0L
 
     fun activeSessionId(): Long = activeNumericSessionId
 
@@ -179,7 +181,13 @@ class OpenLessDockBridgeStateTracker {
     }
 
     fun isStartAborted(sessionId: Long): Boolean =
-        sessionId > 0L && (sessionId <= retiredSessionFloor || abortedStartSessions.contains(sessionId))
+        sessionId > 0L && (
+            sessionId <= retiredSessionFloor ||
+                (retiredHighRangeStart > 0L && sessionId in retiredHighRangeStart..retiredHighRangeEnd) ||
+                abortedStartSessions.contains(sessionId)
+            )
+
+    internal fun abortedStartCacheSize(): Int = abortedStartSessions.size
 
     fun consumeAbortedStart(sessionId: Long): Boolean = isStartAborted(sessionId)
 
@@ -378,16 +386,49 @@ class OpenLessDockBridgeStateTracker {
 
     private fun recordAbortedStart(sessionId: Long) {
         if (sessionId <= 0L || sessionId <= retiredSessionFloor) return
+        if (retiredHighRangeStart > 0L && sessionId in retiredHighRangeStart..retiredHighRangeEnd) return
         abortedStartSessions.add(sessionId)
         while (abortedStartSessions.size > MAX_RETIRED_IDS) {
             val candidate = abortedStartSessions
                 .filter { activeNumericSessionId == 0L || it < activeNumericSessionId }
                 .minOrNull()
-                ?: break
-            abortedStartSessions.remove(candidate)
-            if (candidate > retiredSessionFloor) {
-                retiredSessionFloor = candidate
+            if (candidate != null) {
+                abortedStartSessions.remove(candidate)
+                if (candidate > retiredSessionFloor) {
+                    retiredSessionFloor = candidate
+                }
+                if (retiredHighRangeStart > 0L && retiredHighRangeStart <= retiredSessionFloor + 1L) {
+                    if (retiredHighRangeEnd > retiredSessionFloor) {
+                        retiredSessionFloor = retiredHighRangeEnd
+                    }
+                    retiredHighRangeStart = 0L
+                    retiredHighRangeEnd = 0L
+                }
+            } else {
+                val aboveCandidate = abortedStartSessions.minOrNull() ?: break
+                abortedStartSessions.remove(aboveCandidate)
+                if (retiredHighRangeEnd > 0L && activeNumericSessionId > 0L && retiredHighRangeEnd < activeNumericSessionId) {
+                    if (retiredHighRangeEnd > retiredSessionFloor) {
+                        retiredSessionFloor = retiredHighRangeEnd
+                    }
+                    retiredHighRangeStart = 0L
+                    retiredHighRangeEnd = 0L
+                }
+                if (retiredHighRangeStart == 0L) {
+                    retiredHighRangeStart = aboveCandidate
+                    retiredHighRangeEnd = aboveCandidate
+                } else {
+                    if (aboveCandidate < retiredHighRangeStart) retiredHighRangeStart = aboveCandidate
+                    if (aboveCandidate > retiredHighRangeEnd) retiredHighRangeEnd = aboveCandidate
+                }
             }
+        }
+    }
+
+    fun rollbackEmission(state: String, sessionId: Long) {
+        if (lastEmittedState == state && lastEmittedSessionId == sessionId) {
+            lastEmittedState = null
+            lastEmittedSessionId = 0L
         }
     }
 
@@ -446,7 +487,7 @@ object OpenLessDockBridge {
         ) {
             val ctx = appContext ?: return
             val emission = synchronized(lock) { tracker.onCapsuleState(state, sessionId) } ?: return
-            broadcastStateToDock(ctx, emission.first, emission.second)
+            deliverStateToDock(ctx, emission.first, emission.second)
         }
     }
 
@@ -509,19 +550,19 @@ object OpenLessDockBridge {
         val emission = synchronized(lock) {
             tracker.emitPhaseForSession(state, sessionId)
         } ?: return
-        broadcastStateToDock(context.applicationContext, emission.first, emission.second)
+        deliverStateToDock(context.applicationContext, emission.first, emission.second)
     }
 
     fun reemitCurrentPhase(context: Context) {
         attach(context)
         val snapshot = synchronized(lock) { tracker.forceCurrentPhaseSnapshot() } ?: return
-        broadcastStateToDock(context.applicationContext, snapshot.first, snapshot.second)
+        deliverStateToDock(context.applicationContext, snapshot.first, snapshot.second)
     }
 
     fun emitTerminalIdleForSession(context: Context, sessionId: Long) {
         attach(context)
         val emission = synchronized(lock) { tracker.emitTerminalIdle(sessionId) } ?: return
-        broadcastStateToDock(context.applicationContext, emission.first, emission.second)
+        deliverStateToDock(context.applicationContext, emission.first, emission.second)
     }
 
     fun isVerifiedDockInstalled(context: Context): Boolean {
@@ -550,24 +591,31 @@ object OpenLessDockBridge {
         trustedDefiner && baseProtection == PermissionInfo.PROTECTION_SIGNATURE
     }.getOrDefault(false)
 
-    private fun broadcastStateToDock(context: Context, state: String, sessionId: Long) {
-        if (sessionId <= 0L) return
-        if (!isVerifiedDockInstalled(context)) return
+    private fun deliverStateToDock(context: Context, state: String, sessionId: Long) {
+        if (!broadcastStateToDock(context, state, sessionId)) {
+            synchronized(lock) { tracker.rollbackEmission(state, sessionId) }
+        }
+    }
+
+    private fun broadcastStateToDock(context: Context, state: String, sessionId: Long): Boolean {
+        if (sessionId <= 0L) return false
+        if (!isVerifiedDockInstalled(context)) return false
         val intent = Intent(OpenLessDockBridgeProtocol.ACTION_STATE_CHANGED).apply {
             setPackage(OpenLessDockBridgeProtocol.DOCK_PACKAGE)
             putExtra(OpenLessDockBridgeProtocol.EXTRA_STATE, state)
             putExtra(OpenLessDockBridgeProtocol.EXTRA_SESSION_ID, sessionId)
         }
-        runCatching {
+        return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle()
                 context.sendBroadcast(intent, OpenLessDockBridgeProtocol.PERMISSION_DOCK_BRIDGE, options)
             } else {
                 context.sendBroadcast(intent, OpenLessDockBridgeProtocol.PERMISSION_DOCK_BRIDGE)
             }
+            true
         }.onFailure { error ->
             Log.w(TAG, "Failed to broadcast state=$state session=$sessionId to OpenLess Dock", error)
-        }
+        }.getOrDefault(false)
     }
 }
 
@@ -630,7 +678,9 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             OpenLessDockBridgeProtocol.ACTION_DOCK_CANCEL,
             -> {
                 if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
-                    // Stale session target; acknowledge cleanly without disturbing newer session.
+                    // Mismatched session target: tombstone it against delayed START(sessionId) and
+                    // acknowledge cleanly without disturbing the currently active unrelated session.
+                    OpenLessDockBridge.markSessionAbortedIfInactive(sessionId)
                     resultCode = Activity.RESULT_OK
                     return
                 }

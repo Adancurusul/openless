@@ -597,7 +597,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             if (!OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
                 OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
             }
-            if (rootView == null) {
+            if (rootView == null && !recording && !processing && !sessionOwnership.owned && nativeBinding?.active != true) {
                 headlessDockOwned = false
                 stopSelf(startId)
             }
@@ -606,9 +606,12 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         if (OpenLessDockBridge.consumeAbortedStart(sessionId)) {
             // Immediate STOP/CANCEL arrived before this queued START ran; never open microphone.
             OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
-            demoteFromRecordingForeground()
+            val hasUnrelatedLiveCapture = recording || processing || sessionOwnership.owned || nativeBinding?.active == true
+            if (!hasUnrelatedLiveCapture) {
+                demoteFromRecordingForeground()
+            }
             demoteTransientBridgeForegroundIfNeeded()
-            if (rootView == null) {
+            if (rootView == null && !hasUnrelatedLiveCapture) {
                 headlessDockOwned = false
                 stopSelf(startId)
             }
@@ -721,7 +724,10 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     private fun handleDockBridgeStop(sessionId: Long, startId: Int) {
-        if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) return
+        if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
+            OpenLessDockBridge.markSessionAbortedIfInactive(sessionId)
+            return
+        }
         if (OpenLessDockBridge.markPendingStartAborted(sessionId)) {
             OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
             if (headlessDockOwned && rootView == null) {
@@ -783,7 +789,10 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     private fun handleDockBridgeCancel(sessionId: Long, startId: Int) {
-        if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) return
+        if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
+            OpenLessDockBridge.markSessionAbortedIfInactive(sessionId)
+            return
+        }
         if (OpenLessDockBridge.markPendingStartAborted(sessionId)) {
             OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
             if (headlessDockOwned && rootView == null) {

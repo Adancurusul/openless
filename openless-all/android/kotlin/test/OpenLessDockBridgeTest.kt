@@ -291,6 +291,35 @@ class OpenLessDockBridgeTest {
     }
 
     @Test
+    fun mismatchedCancelBehindActiveSessionRemainsBoundedAndBlocksDelayedStart() {
+        val tracker = OpenLessDockBridgeStateTracker()
+        assertEquals(10L, tracker.beginDockSession(10L))
+        // Out-of-order CANCEL(11..210) while session 10 is active must stay strictly bounded <= 64
+        // and keep every single cancelled future ID blocked without aborting active session 10.
+        for (futureId in 11L..210L) {
+            assertFalse(tracker.matchesStopOrCancelSession(futureId))
+            tracker.markSessionAbortedIfInactive(futureId)
+        }
+        assertTrue(tracker.abortedStartCacheSize() <= 64)
+        assertFalse(tracker.isStartAborted(10L))
+        assertTrue(tracker.isStartAborted(11L))
+        assertTrue(tracker.isStartAborted(100L))
+        assertTrue(tracker.isStartAborted(210L))
+        // After session 10 ends, delayed START(11) is still rejected
+        assertEquals("idle" to 10L, tracker.emitTerminalIdle(10L))
+        assertTrue(tracker.isStartAborted(11L))
+        assertTrue(tracker.isStartAborted(210L))
+
+        // Failed broadcast rollback restores deduplication retryability
+        val retryTracker = OpenLessDockBridgeStateTracker()
+        assertEquals(30L, retryTracker.beginDockSession(30L))
+        assertEquals("recording" to 30L, retryTracker.emitPhaseForSession("recording", 30L))
+        assertNull(retryTracker.emitPhaseForSession("recording", 30L))
+        retryTracker.rollbackEmission("recording", 30L)
+        assertEquals("recording" to 30L, retryTracker.emitPhaseForSession("recording", 30L))
+    }
+
+    @Test
     fun overlayProducerBindingAllowsRetryAfterRejectedTerminationAndPreservesStopOnCancelFailure() {
         var req = 0L
         val owner = CaptureProducerOwner(CaptureProducerSource.OVERLAY, generation = 1L, targetEpoch = 1L)
