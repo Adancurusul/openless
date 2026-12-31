@@ -323,6 +323,30 @@ function mergeApplicationChildren(manifestXml) {
       changed = true;
       continue;
     }
+    if (marker === '.OpenLessOverlayService') {
+      const serviceRe =
+        /<service\b([^>]*\bandroid:name="\.OpenLessOverlayService"[^>]*)(?:\/>|>([\s\S]*?)<\/service>)/g;
+      const realMatches = [...content.matchAll(serviceRe)];
+      if (realMatches.length > 0) {
+        const attrs = realMatches[0][1];
+        const alreadyCanonical =
+          realMatches.length === 1 &&
+          /\bandroid:exported="false"/.test(attrs) &&
+          /\bandroid:foregroundServiceType="microphone"/.test(attrs);
+        if (!alreadyCanonical) {
+          let emittedCanonical = false;
+          content = content.replace(serviceRe, () => {
+            if (!emittedCanonical) {
+              emittedCanonical = true;
+              return snippet;
+            }
+            return '';
+          });
+          changed = true;
+        }
+        continue;
+      }
+    }
     if (snippetExists(content, marker)) {
       continue;
     }

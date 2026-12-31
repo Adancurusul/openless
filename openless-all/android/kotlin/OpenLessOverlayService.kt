@@ -382,6 +382,10 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             }
             val isTerminal = state == "done" || state == "idle" || state == "cancelled" || state == "error"
             if (isTerminal) {
+                if (cleanUuid != null && legacyActiveSessionUuid == null && (headlessDockOwned || legacyDockSessionId > 0L)) {
+                    retireLegacyUuid(cleanUuid)
+                    return
+                }
                 if (cleanUuid != null && legacyActiveSessionUuid != null && cleanUuid != legacyActiveSessionUuid) {
                     retireLegacyUuid(cleanUuid)
                     return
@@ -609,7 +613,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             val activeBinding = nativeBinding
             if (activeBinding?.active == true) {
                 if (nativeBindingDockSessionId > 0L && nativeBindingDockSessionId == sessionId) {
-                    OpenLessDockBridge.beginDockSession(this, sessionId)
+                    OpenLessDockBridge.beginDockSession(this, sessionId, requiresNativeUuid = true)
                     if (activeBinding.sessionId != null) {
                         val state = if (activeBinding.ending) {
                             OpenLessDockBridgeProtocol.STATE_PROCESSING
@@ -634,7 +638,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 demoteTransientBridgeForegroundIfNeeded()
                 return
             }
-            val boundSessionId = OpenLessDockBridge.beginDockSession(this, sessionId)
+            val boundSessionId = OpenLessDockBridge.beginDockSession(this, sessionId, requiresNativeUuid = true)
             if (rootView == null) {
                 headlessDockOwned = true
                 if (ensureHeadlessNativeBinding() == null) {
@@ -904,7 +908,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         }
         if (nativeCapture != null) {
             val binding = nativeBinding
-            val matchesNativeSession = sessionId == 0L || nativeBindingDockSessionId == sessionId
+            val matchesNativeSession = sessionId > 0L && nativeBindingDockSessionId == sessionId
             if (binding != null && binding.active && !binding.ending && matchesNativeSession) {
                 val command = binding.auxiliary("voice_edit")
                 if (command != null) {
@@ -913,39 +917,19 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     // Async native startup has not delivered sessionId yet; replay on "started".
                     pendingNativeVoiceEdit = true
                 }
-                demoteTransientBridgeForegroundIfNeeded()
-            } else if (sessionId == 0L) {
-                handleDockBridgeStart(
-                    sessionId = sessionId,
-                    startId = startId,
-                    foregroundStart = foregroundStart,
-                )
-            } else {
-                // Session-bound POLISH arrived after that session ended/cancelled: never restart mic.
-                demoteTransientBridgeForegroundIfNeeded()
             }
+            // Idle POLISH is already dispatched as ACTION_DOCK_START by OpenLessDockBridgeReceiver;
+            // never restart an ended/cancelled recording from handleDockBridgePolish.
+            demoteTransientBridgeForegroundIfNeeded()
             return
         }
-        val matchesLegacySession = sessionId == 0L || legacyDockSessionId == sessionId
+        val matchesLegacySession = sessionId > 0L && legacyDockSessionId == sessionId
         if (recording && matchesLegacySession) {
             if (finalizeVoiceEditFromOverlay()) {
-                val activeId = legacyDockSessionId.takeIf { it > 0L }
-                    ?: OpenLessDockBridge.activeSessionId().takeIf { it > 0L }
-                    ?: sessionId
-                if (activeId > 0L) {
-                    OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, activeId)
-                }
+                OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, sessionId)
             }
-        } else if (sessionId == 0L) {
-            handleDockBridgeStart(
-                sessionId = sessionId,
-                startId = startId,
-                foregroundStart = foregroundStart,
-            )
-        } else {
-            // Session-bound POLISH arrived after that session ended/cancelled: never restart mic.
-            demoteTransientBridgeForegroundIfNeeded()
         }
+        demoteTransientBridgeForegroundIfNeeded()
     }
 
     private fun maybeStopHeadlessAfterTerminalState() {

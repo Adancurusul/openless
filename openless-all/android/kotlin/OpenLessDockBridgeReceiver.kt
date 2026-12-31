@@ -104,6 +104,7 @@ class OpenLessDockBridgeStateTracker {
     private var activePhaseRank: Int = 0 // 0=none, 1=recording, 2=processing, 3=idle
     private var activeSessionOwnedByDock: Boolean = false
     private var activeSessionReservedForStart: Boolean = false
+    private var activeSessionRequiresNativeUuid: Boolean = false
     private var lastEmittedState: String? = null
     private var lastEmittedSessionId: Long = 0L
     private val retiredNativeUuids = LinkedHashSet<String>()
@@ -173,12 +174,13 @@ class OpenLessDockBridgeStateTracker {
 
     fun consumeAbortedStart(sessionId: Long): Boolean = isStartAborted(sessionId)
 
-    fun beginDockSession(dockSessionId: Long): Long {
+    fun beginDockSession(dockSessionId: Long, requiresNativeUuid: Boolean = false): Long {
         if (activeNumericSessionId > 0L &&
             activeSessionOwnedByDock &&
             (dockSessionId <= 0L || activeNumericSessionId == dockSessionId)
         ) {
             activeSessionReservedForStart = false
+            activeSessionRequiresNativeUuid = requiresNativeUuid
             return activeNumericSessionId
         }
         val id = normalizeDockSessionId(dockSessionId)
@@ -188,6 +190,7 @@ class OpenLessDockBridgeStateTracker {
         activePhaseRank = 1
         activeSessionOwnedByDock = true
         activeSessionReservedForStart = false
+        activeSessionRequiresNativeUuid = requiresNativeUuid
         return id
     }
 
@@ -262,8 +265,8 @@ class OpenLessDockBridgeStateTracker {
                 return null
             }
             activeNativeSessionUuid = cleanUuid
-        } else if (cleanUuid == null && activeNativeSessionUuid != null) {
-            // Once bound to a canonical native UUID, ignore UUID-less frames so uncorrelated idle cannot clear it.
+        } else if (cleanUuid == null && (activeNativeSessionUuid != null || activeSessionRequiresNativeUuid)) {
+            // Once bound to a canonical native UUID, or while awaiting native UUID confirmation, ignore UUID-less frames.
             return null
         }
 
@@ -379,6 +382,7 @@ class OpenLessDockBridgeStateTracker {
         activePhaseRank = 0
         activeSessionOwnedByDock = false
         activeSessionReservedForStart = false
+        activeSessionRequiresNativeUuid = false
     }
 
     private fun recordEmission(state: String, sessionId: Long): Pair<String, Long>? {
@@ -457,9 +461,9 @@ object OpenLessDockBridge {
 
     fun consumeAbortedStart(sessionId: Long): Boolean = isStartAborted(sessionId)
 
-    fun beginDockSession(context: Context, dockSessionId: Long): Long {
+    fun beginDockSession(context: Context, dockSessionId: Long, requiresNativeUuid: Boolean = false): Long {
         attach(context)
-        return synchronized(lock) { tracker.beginDockSession(dockSessionId) }
+        return synchronized(lock) { tracker.beginDockSession(dockSessionId, requiresNativeUuid) }
     }
 
     fun bindNativeSessionUuid(dockSessionId: Long, nativeSessionUuid: String?) {
@@ -718,7 +722,12 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                 } else {
                     0L
                 }
-                val effectiveSessionId = if (reservedSessionId > 0L) reservedSessionId else sessionId
+                val effectiveSessionId = when {
+                    reservedSessionId > 0L -> reservedSessionId
+                    action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH && sessionId == 0L ->
+                        OpenLessDockBridge.activeSessionId().takeIf { it > 0L } ?: sessionId
+                    else -> sessionId
+                }
                 if (dispatchToOverlayService(appCtx, serviceAction, effectiveSessionId, allowForegroundFallback = willStartRecording)) {
                     resultCode = Activity.RESULT_OK
                 } else {

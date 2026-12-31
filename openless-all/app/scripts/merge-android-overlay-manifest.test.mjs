@@ -105,6 +105,7 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
       <!-- <queries><package android:name="com.openless.dock" /></queries> -->
       <application>
         <!-- <receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" /> -->
+        <service android:name=".OpenLessOverlayService" android:exported="true" />
         <receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" />
         <receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" />
         <activity android:name=".MainActivity" android:exported="true">${filter}</activity>
@@ -115,6 +116,13 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
   assert.equal(commentedRes.status, 0, commentedRes.stderr);
   const commentedOut = readFileSync(manifest, 'utf8');
   const uncommented = commentedOut.replace(/<!--[\s\S]*?-->/g, '');
+  const liveOverlayServices = uncommented.match(/<service\b[^>]*android:name="\.OpenLessOverlayService"[^>]*>/g) ?? [];
+  assert.equal(liveOverlayServices.length, 1, 'OpenLessOverlayService must be single canonical entry');
+  assert.ok(
+    liveOverlayServices[0].includes('android:exported="false"') &&
+      liveOverlayServices[0].includes('android:foregroundServiceType="microphone"'),
+    'insecure exported OpenLessOverlayService must be canonicalized to exported=false microphone FGS',
+  );
   const livePerms = uncommented.match(/<permission\b[^>]*android:name="com\.openless\.dock\.permission\.DOCK_BRIDGE"[^>]*>/g) ?? [];
   assert.equal(livePerms.length, 1, 'real signature permission must be inserted outside comments');
   assert.ok(livePerms[0].includes('android:protectionLevel="signature"'));
