@@ -220,9 +220,10 @@ class OpenLessDockBridgeTest {
         tracker.bindNativeSessionUuid(12L, "uuid-live-12")
         assertNull(tracker.onCapsuleState("idle", null))
         assertEquals(12L, tracker.activeSessionId())
-        // Matching UUID terminal frame cleanly finishes session 12
+        // Matching UUID terminal frame cleanly finishes session 12 and tombstones ID 12 against replay
         assertEquals("idle" to 12L, tracker.onCapsuleState("done", "uuid-live-12"))
         assertEquals(0L, tracker.activeSessionId())
+        assertTrue(tracker.isStartAborted(12L))
     }
 
     @Test

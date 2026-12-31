@@ -272,6 +272,9 @@ class OpenLessDockBridgeStateTracker {
         activeSessionReservedForStart = false
         val emission = recordEmission(mapped, sessionId)
         if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
+            if (activeSessionOwnedByDock) {
+                recordAbortedStart(sessionId)
+            }
             clearActiveSession()
         }
         return emission
@@ -667,8 +670,18 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     Log.i(TAG, "Refused DOCK_TOGGLE for foreign mirrored native session")
                     return
                 }
-                val willStartRecording = action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
+                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH &&
+                    sessionId > 0L &&
                     !OpenLessDockBridge.isSessionActive()
+                ) {
+                    // Session-bound POLISH arriving while idle must NEVER reserve or restart the microphone.
+                    OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
+                    Log.i(TAG, "Ignored idle session-bound DOCK_POLISH session=$sessionId")
+                    return
+                }
+                val willStartRecording = action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
+                    (!OpenLessDockBridge.isSessionActive() &&
+                        (action != OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH || sessionId == 0L))
                 if (willStartRecording &&
                     appCtx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
                 ) {
