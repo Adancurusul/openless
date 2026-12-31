@@ -341,6 +341,28 @@ class OpenLessDockBridgeTest {
         assertNull(retryTracker.emitPhaseForSession("recording", 30L))
         retryTracker.rollbackEmission("recording", 30L)
         assertEquals("recording" to 30L, retryTracker.emitPhaseForSession("recording", 30L))
+
+        // Auto-allocation (POLISH(0) or foreign mirrored capture) never reuses a cancelled ID,
+        // and emitTerminalIdle never clears a live foreign mirrored session.
+        val allocTracker = OpenLessDockBridgeStateTracker()
+        assertEquals(1L, allocTracker.beginDockSession(1L))
+        allocTracker.markSessionAbortedIfInactive(2L)
+        assertEquals("idle" to 1L, allocTracker.emitTerminalIdle(1L))
+        val allocatedPolishId = allocTracker.reserveDockStart(0L)
+        assertTrue(allocatedPolishId > 2L)
+        assertFalse(allocTracker.isStartAborted(allocatedPolishId))
+        assertEquals("idle" to allocatedPolishId, allocTracker.emitTerminalIdle(allocatedPolishId))
+
+        val foreignEmission = allocTracker.onCapsuleState("recording", "uuid-foreign-alloc")
+        assertNotNull(foreignEmission)
+        val foreignId = foreignEmission!!.second
+        assertTrue(foreignId > allocatedPolishId)
+        assertFalse(allocTracker.isStartAborted(foreignId))
+        // Dock command-path emitTerminalIdle must never clear a live foreign mirrored session
+        assertNull(allocTracker.emitTerminalIdle(foreignId))
+        assertNull(allocTracker.emitTerminalIdle(0L))
+        assertEquals(foreignId, allocTracker.activeSessionId())
+        assertTrue(allocTracker.isForeignMirroredSession(foreignId))
     }
 
     @Test

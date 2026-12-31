@@ -364,15 +364,20 @@ class OpenLessDockBridgeStateTracker {
 
     fun emitTerminalIdle(requestedSessionId: Long): Pair<String, Long>? {
         if (activeNumericSessionId > 0L &&
+            activeSessionOwnedByDock &&
             (requestedSessionId <= 0L || requestedSessionId == activeNumericSessionId)
         ) {
             val id = activeNumericSessionId
-            val wasDockOwned = activeSessionOwnedByDock
             clearActiveSession()
-            if (wasDockOwned) {
-                recordAbortedStart(id)
-            }
+            recordAbortedStart(id)
             return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, id)
+        }
+        if (activeNumericSessionId > 0L &&
+            !activeSessionOwnedByDock &&
+            (requestedSessionId <= 0L || requestedSessionId == activeNumericSessionId)
+        ) {
+            // Never allow a Dock command path to clear or fake-idle a live foreign mirrored capture.
+            return null
         }
         if (requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
             if (requestedSessionId > watermark) watermark = requestedSessionId
@@ -392,7 +397,10 @@ class OpenLessDockBridgeStateTracker {
         }
 
     private fun allocateNextId(): Long {
-        val next = watermark + 1L
+        var next = maxOf(watermark, retiredSessionFloor, retiredHighRangeEnd) + 1L
+        while (isStartAborted(next)) {
+            next += 1L
+        }
         check(next < OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
             "Dock bridge session ID range exhausted"
         }
@@ -409,7 +417,11 @@ class OpenLessDockBridgeStateTracker {
     }
 
     private fun recordAbortedStart(sessionId: Long) {
-        if (sessionId <= 0L || sessionId <= retiredSessionFloor) return
+        if (sessionId <= 0L) return
+        if (sessionId in 1L until OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID && sessionId > watermark) {
+            watermark = sessionId
+        }
+        if (sessionId <= retiredSessionFloor) return
         if (retiredHighRangeStart > 0L && sessionId in retiredHighRangeStart..retiredHighRangeEnd) return
         abortedStartSessions.add(sessionId)
         while (abortedStartSessions.size > MAX_RETIRED_IDS) {
@@ -763,6 +775,12 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE,
             OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH,
             -> {
+                if (OpenLessDockBridge.isForeignMirroredSession(0L)) {
+                    // Never allow Dock START/TOGGLE/POLISH (including stale aborted IDs) to hijack or clear a live foreign capture.
+                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
+                    Log.i(TAG, "Refused $action while foreign mirrored session=${OpenLessDockBridge.activeSessionId()} is active")
+                    return
+                }
                 if (sessionId > 0L && OpenLessDockBridge.isStartAborted(sessionId)) {
                     OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
                     return
@@ -772,12 +790,6 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                 ) {
                     // Duplicate queued START for the exact same pending reservation: ACK without double-dispatch.
                     resultCode = Activity.RESULT_OK
-                    return
-                }
-                if (OpenLessDockBridge.isForeignMirroredSession(0L)) {
-                    // Never allow Dock START/TOGGLE/POLISH to hijack or stop a foreign mirrored session.
-                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
-                    Log.i(TAG, "Refused $action while foreign mirrored session=${OpenLessDockBridge.activeSessionId()} is active")
                     return
                 }
                 if ((action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
