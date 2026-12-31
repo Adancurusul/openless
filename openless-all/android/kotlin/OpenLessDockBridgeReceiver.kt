@@ -133,9 +133,12 @@ class OpenLessDockBridgeStateTracker {
         else -> OpenLessDockBridgeProtocol.STATE_IDLE
     }
 
-    /** Returns only confirmed live phases; never reports a pending start reservation as recording. */
+    private fun isAwaitingProducerConfirmation(): Boolean =
+        activeSessionReservedForStart || (activeSessionRequiresNativeUuid && activeNativeSessionUuid == null)
+
+    /** Returns only confirmed live phases; never reports pending reservations or unconfirmed native starts as recording. */
     fun currentLivePhaseState(): String = when {
-        activeSessionReservedForStart -> OpenLessDockBridgeProtocol.STATE_IDLE
+        isAwaitingProducerConfirmation() -> OpenLessDockBridgeProtocol.STATE_IDLE
         activePhaseRank == 1 -> OpenLessDockBridgeProtocol.STATE_RECORDING
         activePhaseRank == 2 -> OpenLessDockBridgeProtocol.STATE_PROCESSING
         else -> OpenLessDockBridgeProtocol.STATE_IDLE
@@ -167,6 +170,12 @@ class OpenLessDockBridgeStateTracker {
         clearActiveSession()
         recordAbortedStart(targetId)
         return true
+    }
+
+    fun markSessionAbortedIfInactive(sessionId: Long) {
+        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) return
+        if (activeNumericSessionId == sessionId) return
+        recordAbortedStart(sessionId)
     }
 
     fun isStartAborted(sessionId: Long): Boolean =
@@ -224,7 +233,7 @@ class OpenLessDockBridgeStateTracker {
 
         // Do not let unrelated foreign capsule frames adopt or clear a pending Dock start reservation
         // or an unconfirmed native-host Dock start awaiting authoritative bindNativeSessionUuid().
-        if (activeSessionReservedForStart || (activeSessionRequiresNativeUuid && activeNativeSessionUuid == null)) {
+        if (isAwaitingProducerConfirmation()) {
             return null
         }
 
@@ -266,8 +275,14 @@ class OpenLessDockBridgeStateTracker {
                 return null
             }
             activeNativeSessionUuid = cleanUuid
-        } else if (cleanUuid == null && (activeNativeSessionUuid != null || activeSessionRequiresNativeUuid)) {
-            // Once bound to a canonical native UUID, or while awaiting native UUID confirmation, ignore UUID-less frames.
+        } else if (cleanUuid == null && (
+                activeNativeSessionUuid != null ||
+                    activeSessionRequiresNativeUuid ||
+                    (activeSessionOwnedByDock && mapped == OpenLessDockBridgeProtocol.STATE_IDLE)
+                )
+        ) {
+            // Once bound to a canonical native UUID, while awaiting native UUID confirmation, or
+            // when an unrelated UUID-less terminal frame arrives for a Dock-owned session, ignore it.
             return null
         }
 
@@ -277,12 +292,15 @@ class OpenLessDockBridgeStateTracker {
         }
 
         val sessionId = activeNumericSessionId
+        val wasDockOwned = activeSessionOwnedByDock
         activePhaseRank = rank
         activeSessionReservedForStart = false
         val emission = recordEmission(mapped, sessionId)
         if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
             clearActiveSession()
-            recordAbortedStart(sessionId)
+            if (wasDockOwned) {
+                recordAbortedStart(sessionId)
+            }
         }
         return emission
     }
@@ -292,7 +310,7 @@ class OpenLessDockBridgeStateTracker {
         if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
             return emitTerminalIdle(requestedSessionId)
         }
-        if (activeNumericSessionId <= 0L) return null
+        if (activeNumericSessionId <= 0L || isAwaitingProducerConfirmation()) return null
         if (requestedSessionId > 0L && requestedSessionId != activeNumericSessionId) return null
         val rank = phaseRankOf(mapped)
         if (rank < activePhaseRank) return null
@@ -302,7 +320,7 @@ class OpenLessDockBridgeStateTracker {
     }
 
     fun forceCurrentPhaseSnapshot(): Pair<String, Long>? {
-        if (activeSessionReservedForStart || activeNumericSessionId <= 0L || activePhaseRank !in 1..2) {
+        if (isAwaitingProducerConfirmation() || activeNumericSessionId <= 0L || activePhaseRank !in 1..2) {
             return null
         }
         val state = currentLivePhaseState()
@@ -453,6 +471,10 @@ object OpenLessDockBridge {
 
     fun markPendingStartAborted(sessionId: Long): Boolean =
         synchronized(lock) { tracker.markPendingStartAborted(sessionId) }
+
+    fun markSessionAbortedIfInactive(sessionId: Long) {
+        synchronized(lock) { tracker.markSessionAbortedIfInactive(sessionId) }
+    }
 
     fun isStartAborted(sessionId: Long): Boolean =
         synchronized(lock) { tracker.isStartAborted(sessionId) }
@@ -624,9 +646,19 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     resultCode = Activity.RESULT_OK
                     return
                 }
-                if (OpenLessOverlayService.instance == null && !OpenLessDockBridge.isSessionActive()) {
-                    OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
-                    resultCode = Activity.RESULT_OK
+                val service = OpenLessOverlayService.instance
+                if (!OpenLessDockBridge.isSessionActive()) {
+                    if (service == null || !service.isCaptureActiveForBridge()) {
+                        // Service absent or idle: emit idle & tombstone sessionId synchronously so
+                        // an out-of-order/queued START(sessionId) can never open the microphone.
+                        OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
+                        resultCode = Activity.RESULT_OK
+                        return
+                    }
+                    // Unmirrored non-Dock capture is active: never stop it or report false idle,
+                    // but still tombstone this Dock sessionId against an out-of-order START.
+                    OpenLessDockBridge.markSessionAbortedIfInactive(sessionId)
+                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
                     return
                 }
                 val serviceAction = if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_STOP) {

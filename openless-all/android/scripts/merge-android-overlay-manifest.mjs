@@ -143,6 +143,16 @@ function parseArgs(argv) {
   return { dryRun };
 }
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function xmlAttr(attrName, value) {
+  const escapedAttr = escapeRegex(attrName);
+  const escapedValue = escapeRegex(value);
+  return `\\b${escapedAttr}\\s*=\\s*(?:"${escapedValue}"|'${escapedValue}')`;
+}
+
 function stripXmlComments(xml) {
   return xml.replace(/<!--[\s\S]*?-->/g, '');
 }
@@ -161,8 +171,7 @@ function maskXmlComments(xml) {
 }
 
 function permissionExists(manifestXml, permissionName) {
-  const escaped = permissionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`<uses-permission[^>]*android:name="${escaped}"[^>]*\\/?>`).test(
+  return new RegExp(`<uses-permission\\b[^>]*${xmlAttr('android:name', permissionName)}[^>]*\\/?>`).test(
     stripXmlComments(manifestXml),
   );
 }
@@ -172,9 +181,8 @@ function mergePermissionDefinitions(manifestXml) {
   let content = masked;
   let changed = false;
   for (const { name, protectionLevel } of PERMISSION_DEFINITIONS) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const tagRe = new RegExp(
-      `<permission\\b([^>]*\\bandroid:name="${escaped}"[^>]*)\\s*(?:\\/>|>[\\s\\S]*?<\\/permission>)`,
+      `<permission\\b([^>]*${xmlAttr('android:name', name)}[^>]*)\\s*(?:\\/>|>[\\s\\S]*?<\\/permission>)`,
       'g',
     );
     const canonical = `    <permission android:name="${name}" android:protectionLevel="${protectionLevel}" />`;
@@ -184,7 +192,7 @@ function mergePermissionDefinitions(manifestXml) {
       const alreadyCanonical =
         matches.length === 1 &&
         matches[0][0].endsWith('/>') &&
-        new RegExp(`\\bandroid:protectionLevel="${protectionLevel}"`).test(firstAttrs);
+        new RegExp(xmlAttr('android:protectionLevel', protectionLevel)).test(firstAttrs);
       if (alreadyCanonical) {
         continue;
       }
@@ -233,8 +241,7 @@ function mergeQueries(manifestXml) {
   let content = masked;
   let changed = false;
   for (const pkg of QUERY_PACKAGES) {
-    const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`<package[^>]*android:name="${escaped}"[^>]*\\/?>`).test(content)) {
+    if (new RegExp(`<package\\b[^>]*${xmlAttr('android:name', pkg)}[^>]*\\/?>`).test(content)) {
       continue;
     }
     const queriesCloseIdx = content.indexOf('</queries>');
@@ -255,14 +262,15 @@ function mergeQueries(manifestXml) {
 }
 
 function ensureApplicationName(manifestXml) {
-  if (/android:name="\.OpenLessApplication"/.test(manifestXml)) {
+  const { masked, restore } = maskXmlComments(manifestXml);
+  if (new RegExp(xmlAttr('android:name', '.OpenLessApplication')).test(masked)) {
     return { content: manifestXml, changed: false };
   }
-  const updated = manifestXml.replace(
+  const updated = masked.replace(
     /<application(\s|>)/,
     '<application android:name=".OpenLessApplication"$1',
   );
-  return { content: updated, changed: updated !== manifestXml };
+  return { content: restore(updated), changed: updated !== masked };
 }
 
 function snippetExists(manifestXml, marker) {
@@ -280,17 +288,17 @@ function mergeApplicationChildren(manifestXml) {
       continue;
     }
     if (marker === '.OpenLessDockBridgeReceiver') {
-      const receiverRe =
-        /<receiver\b([^>]*\bandroid:name="\.OpenLessDockBridgeReceiver"[^>]*)(?:\/>|>([\s\S]*?)<\/receiver>)/g;
+      const receiverRe = new RegExp(
+        `<receiver\\b([^>]*${xmlAttr('android:name', '.OpenLessDockBridgeReceiver')}[^>]*)(?:\\/>|>([\\s\\S]*?)<\\/receiver>)`,
+        'g',
+      );
       const hasAction = (body, action) =>
-        new RegExp(`<action\\b[^>]*\\bandroid:name="${action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*\\/>`).test(
-          body,
-        );
+        new RegExp(`<action\\b[^>]*${xmlAttr('android:name', action)}[^>]*\\/>`).test(body);
       const isProtectedReceiver = (attrs, rawBody) => {
         const body = rawBody ?? '';
         return (
-          /\bandroid:permission="com\.openless\.dock\.permission\.DOCK_BRIDGE"/.test(attrs) &&
-          /\bandroid:exported="true"/.test(attrs) &&
+          new RegExp(xmlAttr('android:permission', 'com.openless.dock.permission.DOCK_BRIDGE')).test(attrs) &&
+          new RegExp(xmlAttr('android:exported', 'true')).test(attrs) &&
           hasAction(body, 'com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
           hasAction(body, 'com.openless.app.action.DOCK_START_DICTATION') &&
           hasAction(body, 'com.openless.app.action.DOCK_STOP_DICTATION') &&
@@ -324,15 +332,17 @@ function mergeApplicationChildren(manifestXml) {
       continue;
     }
     if (marker === '.OpenLessOverlayService') {
-      const serviceRe =
-        /<service\b([^>]*\bandroid:name="\.OpenLessOverlayService"[^>]*)(?:\/>|>([\s\S]*?)<\/service>)/g;
+      const serviceRe = new RegExp(
+        `<service\\b([^>]*${xmlAttr('android:name', '.OpenLessOverlayService')}[^>]*)(?:\\/>|>([\\s\\S]*?)<\\/service>)`,
+        'g',
+      );
       const realMatches = [...content.matchAll(serviceRe)];
       if (realMatches.length > 0) {
         const attrs = realMatches[0][1];
         const alreadyCanonical =
           realMatches.length === 1 &&
-          /\bandroid:exported="false"/.test(attrs) &&
-          /\bandroid:foregroundServiceType="microphone"/.test(attrs);
+          new RegExp(xmlAttr('android:exported', 'false')).test(attrs) &&
+          new RegExp(xmlAttr('android:foregroundServiceType', 'microphone')).test(attrs);
         if (!alreadyCanonical) {
           let emittedCanonical = false;
           content = content.replace(serviceRe, () => {

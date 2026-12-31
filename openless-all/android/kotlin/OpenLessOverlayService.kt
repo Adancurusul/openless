@@ -390,7 +390,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     retireLegacyUuid(cleanUuid)
                     return
                 }
-                if (cleanUuid == null && legacyActiveSessionUuid != null && (headlessDockOwned || legacyDockSessionId > 0L)) {
+                if (cleanUuid == null && (headlessDockOwned || legacyDockSessionId > 0L)) {
                     return
                 }
                 retireLegacyUuid(cleanUuid ?: legacyActiveSessionUuid)
@@ -505,9 +505,17 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 beginDictationFromOverlay()
             }
             ACTION_HIDE -> {
-                val keepHeadlessAlive = headlessDockOwned && rootView == null &&
+                val hasActiveHeadlessCapture = headlessDockOwned && rootView == null &&
                     (recording || processing || nativeBinding?.active == true)
-                if (keepHeadlessAlive) {
+                if (hasActiveHeadlessCapture) {
+                    return START_NOT_STICKY
+                }
+                val hasActiveVisibleLegacyDockCapture = nativeCapture == null &&
+                    legacyDockSessionId > 0L &&
+                    (recording || processing || sessionOwnership.owned)
+                if (hasActiveVisibleLegacyDockCapture) {
+                    headlessDockOwned = true
+                    hideOverlay()
                     return START_NOT_STICKY
                 }
                 hideOverlay()
@@ -566,6 +574,9 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         }
         return START_STICKY
     }
+
+    internal fun isCaptureActiveForBridge(): Boolean =
+        recording || processing || sessionOwnership.owned || nativeBinding?.active == true || nativeMirrorSession != null
 
     private fun demoteTransientBridgeForegroundIfNeeded() {
         if (!transientBridgeForegroundActive) return
@@ -711,6 +722,15 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     private fun handleDockBridgeStop(sessionId: Long, startId: Int) {
         if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) return
+        if (OpenLessDockBridge.markPendingStartAborted(sessionId)) {
+            OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
+            if (headlessDockOwned && rootView == null) {
+                headlessDockOwned = false
+                revokeNativeRoot()
+                stopSelf(startId)
+            }
+            return
+        }
         if (nativeCapture == null && instance !== this) {
             OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
             stopSelf(startId)
@@ -764,6 +784,15 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     private fun handleDockBridgeCancel(sessionId: Long, startId: Int) {
         if (!OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) return
+        if (OpenLessDockBridge.markPendingStartAborted(sessionId)) {
+            OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
+            if (headlessDockOwned && rootView == null) {
+                headlessDockOwned = false
+                revokeNativeRoot()
+                stopSelf(startId)
+            }
+            return
+        }
         if (nativeCapture == null && instance !== this) {
             OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
             stopSelf(startId)
@@ -1678,22 +1707,27 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     private fun stopRecordingFromOverlay(translation: Boolean = false): Boolean {
         if (nativeCapture != null) { return endNative(translation = translation) == NativeEndOutcome.DELIVERED }
-        sessionOwnership.release()
         return try {
-            recording = false
-            processing = true
-            applyVisualState(OverlayVisualState.Processing)
             if (translation) {
                 OpenLessNative.nativeStopDictationWithTranslation(true)
             } else {
                 OpenLessNative.nativeStopDictation()
             }
+            sessionOwnership.release()
+            recording = false
+            processing = true
+            applyVisualState(OverlayVisualState.Processing)
             true
         } catch (error: Throwable) {
             Log.w(TAG, "stop dictation bridge unavailable", error)
-            recording = false
-            processing = false
-            applyVisualState(OverlayVisualState.Error)
+            if (legacyDockSessionId > 0L && recording) {
+                applyVisualState(OverlayVisualState.Recording)
+            } else {
+                sessionOwnership.release()
+                recording = false
+                processing = false
+                applyVisualState(OverlayVisualState.Error)
+            }
             showToast("语音服务未就绪，请打开 OpenLess 后重试")
             false
         }

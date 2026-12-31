@@ -242,9 +242,13 @@ class OpenLessDockBridgeTest {
         }
         t2.reserveDockStart(1L)
         assertTrue(t2.markPendingStartAborted(1L))
-        // Native Dock start awaiting authoritative UUID confirmation must ignore BOTH UUID-less and foreign UUID frames
+        // Native Dock start awaiting authoritative UUID confirmation must ignore BOTH UUID-less and foreign UUID frames,
+        // and must NEVER advertise recording via currentLivePhaseState/forceCurrentPhaseSnapshot before UUID binding.
         val t3 = OpenLessDockBridgeStateTracker()
         assertEquals(7L, t3.beginDockSession(7L, requiresNativeUuid = true))
+        assertEquals(OpenLessDockBridgeProtocol.STATE_IDLE, t3.currentLivePhaseState())
+        assertNull(t3.forceCurrentPhaseSnapshot())
+        assertNull(t3.emitPhaseForSession("recording", 7L))
         assertNull(t3.onCapsuleState("idle", null))
         assertNull(t3.onCapsuleState("recording", "uuid-foreign-hijack"))
         assertNull(t3.onCapsuleState("idle", "uuid-foreign-hijack"))
@@ -252,7 +256,38 @@ class OpenLessDockBridgeTest {
         assertFalse(t3.isStartAborted(7L))
         t3.bindNativeSessionUuid(7L, "uuid-authoritative-7")
         assertEquals("recording" to 7L, t3.onCapsuleState("recording", "uuid-authoritative-7"))
+        assertEquals("recording" to 7L, t3.forceCurrentPhaseSnapshot())
         assertEquals("idle" to 7L, t3.onCapsuleState("done", "uuid-authoritative-7"))
+
+        // Legacy Dock start awaiting first UUID-bearing frame must also ignore delayed UUID-less terminal idle
+        val t4 = OpenLessDockBridgeStateTracker()
+        assertEquals(15L, t4.beginDockSession(15L, requiresNativeUuid = false))
+        assertNull(t4.onCapsuleState("idle", null))
+        assertNull(t4.onCapsuleState("done", null))
+        assertEquals(15L, t4.activeSessionId())
+        assertFalse(t4.isStartAborted(15L))
+        assertEquals("recording" to 15L, t4.onCapsuleState("recording", "uuid-legacy-15"))
+        assertEquals("idle" to 15L, t4.onCapsuleState("done", "uuid-legacy-15"))
+        assertTrue(t4.isStartAborted(15L))
+    }
+
+    @Test
+    fun foreignMirroredSessionCompletionDoesNotBlockDockCommandSessionIds() {
+        val tracker = OpenLessDockBridgeStateTracker()
+        // OpenLess-initiated foreign session locally allocates numeric ID 1 and completes
+        assertEquals("recording" to 1L, tracker.onCapsuleState("recording", "uuid-foreign-1"))
+        assertTrue(tracker.isForeignMirroredSession(1L))
+        assertEquals("idle" to 1L, tracker.onCapsuleState("done", "uuid-foreign-1"))
+        // Must NOT tombstone ID 1 in Dock's command namespace
+        assertFalse(tracker.isStartAborted(1L))
+        assertEquals(1L, tracker.reserveDockStart(1L))
+        assertTrue(tracker.isPendingStartReservation(1L))
+        // Explicit out-of-order STOP(2) while idle still tombstones Dock ID 2
+        tracker.markSessionAbortedIfInactive(2L)
+        assertTrue(tracker.isStartAborted(2L))
+        // Must never tombstone the currently active session ID 1
+        tracker.markSessionAbortedIfInactive(1L)
+        assertFalse(tracker.isStartAborted(1L))
     }
 
     @Test

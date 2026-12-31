@@ -140,6 +140,40 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
     liveReceivers[0].includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"'),
     'real receiver after commented receiver must be upgraded with DOCK_BRIDGE permission',
   );
+
+  // Valid single-quoted/spaced XML attributes and commented <application android:name=".OpenLessApplication">
+  // must be detected, canonicalized without duplication, and never fool ensureApplicationName.
+  writeFileSync(
+    manifest,
+    `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+      <permission android:name = 'com.openless.dock.permission.DOCK_BRIDGE' android:protectionLevel = 'normal' />
+      <!-- <application android:name=".OpenLessApplication"> -->
+      <application>
+        <service android:name = '.OpenLessOverlayService' android:exported = 'true' />
+        <receiver android:name = '.OpenLessDockBridgeReceiver' android:exported = 'true' />
+        <activity android:name=".MainActivity" android:exported="true">${filter}</activity>
+      </application>
+    </manifest>`,
+  );
+  const variantRes = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  assert.equal(variantRes.status, 0, variantRes.stderr);
+  const variantUncommented = readFileSync(manifest, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  assert.ok(
+    /<application\b[^>]*android:name="\.OpenLessApplication"/.test(variantUncommented),
+    'real <application> must receive android:name=".OpenLessApplication" even after commented declaration',
+  );
+  const variantReceivers = variantUncommented.match(/<receiver\b[^>]*OpenLessDockBridgeReceiver[^>]*>/g) ?? [];
+  assert.equal(variantReceivers.length, 1, 'single-quoted/spaced receiver must be replaced, not duplicated');
+  assert.ok(
+    variantReceivers[0].includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"'),
+    'single-quoted/spaced receiver must be upgraded with DOCK_BRIDGE permission',
+  );
+  const variantPerms = variantUncommented.match(/<permission\b[^>]*DOCK_BRIDGE[^>]*>/g) ?? [];
+  assert.equal(variantPerms.length, 1, 'single-quoted/spaced permission must be upgraded in place');
+  assert.ok(variantPerms[0].includes('android:protectionLevel="signature"'));
+  const variantServices = variantUncommented.match(/<service\b[^>]*OpenLessOverlayService[^>]*>/g) ?? [];
+  assert.equal(variantServices.length, 1, 'single-quoted/spaced overlay service must be canonicalized in place');
+  assert.ok(variantServices[0].includes('android:exported="false"'));
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }
