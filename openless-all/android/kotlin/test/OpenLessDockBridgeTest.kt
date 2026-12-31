@@ -216,14 +216,24 @@ class OpenLessDockBridgeTest {
         assertEquals(12L, tracker.activeSessionId())
         assertTrue(tracker.isDockOwnedSession())
 
-        // Once bound to canonical native UUID, UUID-less terminal frames must not clear session 12
+        // Once bound to canonical native UUID, UUID-less or foreign UUID frames must NEVER displace session 12
         tracker.bindNativeSessionUuid(12L, "uuid-live-12")
         assertNull(tracker.onCapsuleState("idle", null))
+        assertNull(tracker.onCapsuleState("recording", "uuid-foreign-unseen"))
         assertEquals(12L, tracker.activeSessionId())
+        assertTrue(tracker.isDockOwnedSession())
+        assertTrue(tracker.matchesStopOrCancelSession(12L))
         // Matching UUID terminal frame cleanly finishes session 12 and tombstones ID 12 against replay
         assertEquals("idle" to 12L, tracker.onCapsuleState("done", "uuid-live-12"))
         assertEquals(0L, tracker.activeSessionId())
         assertTrue(tracker.isStartAborted(12L))
+
+        // Monotonic floor keeps old retired IDs blocked even after > 64 subsequent sessions
+        for (sid in 20L..100L) {
+            tracker.emitTerminalIdle(sid)
+        }
+        assertTrue(tracker.isStartAborted(12L))
+        assertTrue(tracker.isStartAborted(20L))
     }
 
     @Test

@@ -108,6 +108,7 @@ class OpenLessDockBridgeStateTracker {
     private var lastEmittedSessionId: Long = 0L
     private val retiredNativeUuids = LinkedHashSet<String>()
     private val abortedStartSessions = LinkedHashSet<Long>()
+    private var retiredSessionFloor: Long = 0L
 
     fun activeSessionId(): Long = activeNumericSessionId
 
@@ -168,7 +169,7 @@ class OpenLessDockBridgeStateTracker {
     }
 
     fun isStartAborted(sessionId: Long): Boolean =
-        sessionId > 0L && abortedStartSessions.contains(sessionId)
+        sessionId > 0L && (sessionId <= retiredSessionFloor || abortedStartSessions.contains(sessionId))
 
     fun consumeAbortedStart(sessionId: Long): Boolean = isStartAborted(sessionId)
 
@@ -236,8 +237,12 @@ class OpenLessDockBridgeStateTracker {
             return recordEmission(mapped, activeNumericSessionId)
         }
 
-        // Native session UUID changed to a brand-new recording session: retire old UUID and advance ID.
+        // Native session UUID changed to a different recording session:
         if (cleanUuid != null && activeNativeSessionUuid != null && cleanUuid != activeNativeSessionUuid) {
+            if (activeSessionOwnedByDock) {
+                // Mirror OverlayProducerBinding.classify(): ignore unrelated foreign UUID frames while Dock owns capture.
+                return null
+            }
             if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
                 retireNativeUuid(cleanUuid)
                 return null
@@ -351,10 +356,16 @@ class OpenLessDockBridgeStateTracker {
     }
 
     private fun recordAbortedStart(sessionId: Long) {
-        if (sessionId <= 0L) return
+        if (sessionId <= 0L || sessionId <= retiredSessionFloor) return
         abortedStartSessions.add(sessionId)
         if (abortedStartSessions.size > MAX_RETIRED_IDS) {
-            abortedStartSessions.remove(abortedStartSessions.first())
+            val lowest = abortedStartSessions.minOrNull() ?: return
+            abortedStartSessions.remove(lowest)
+            val safeCap = if (activeNumericSessionId > 0L) activeNumericSessionId - 1L else lowest
+            val nextFloor = minOf(lowest, safeCap)
+            if (nextFloor > retiredSessionFloor) {
+                retiredSessionFloor = nextFloor
+            }
         }
     }
 

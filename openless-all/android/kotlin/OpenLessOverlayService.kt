@@ -953,8 +953,12 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     override fun onDestroy() {
         nativeAlive = false
+        val staleLegacyDockId = legacyDockSessionId
         legacyDockSessionId = 0L
         revokeNativeRoot()
+        if (nativeCapture == null && staleLegacyDockId > 0L) {
+            OpenLessDockBridge.emitTerminalIdleForSession(this, staleLegacyDockId)
+        }
         sessionOwnership.release()
         if (OpenLessOverlayBridge.listener === this) {
             OpenLessOverlayBridge.listener = null
