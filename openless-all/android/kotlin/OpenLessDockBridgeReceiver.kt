@@ -434,7 +434,9 @@ class OpenLessDockBridgeStateTracker {
             return null
         }
         if (requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
-            if (requestedSessionId > watermark) watermark = requestedSessionId
+            if (requestedSessionId < OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID && requestedSessionId > watermark) {
+                watermark = requestedSessionId
+            }
             recordAbortedStart(requestedSessionId)
             // Always emit explicit command-path terminal idle (even on repeated STOP/CANCEL retry)
             // so Dock can recover a missed broadcast without clearing an unrelated active session.

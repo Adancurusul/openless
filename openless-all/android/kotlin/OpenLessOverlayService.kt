@@ -134,7 +134,9 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             bridge.updateOwner(owner, active = true, attached = root.isAttachedToWindow, sensitive = false)
             nativeObserver = bridge.observe(owner) { json ->
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    if (nativeAlive && nativeRoot === root && nativeBinding === binding) nativeProducerEvent(binding, json)
+                    if (nativeAlive && (nativeRoot === root || (headlessDockOwned && nativeRoot == null)) && nativeBinding === binding) {
+                        nativeProducerEvent(binding, json)
+                    }
                 }
             }
             root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -578,6 +580,33 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     hideOverlay()
                     return START_NOT_STICKY
                 }
+                val hasActiveVisibleNativeDockCapture = nativeCapture != null &&
+                    nativeBindingDockSessionId > 0L &&
+                    nativeBinding?.active == true
+                if (hasActiveVisibleNativeDockCapture) {
+                    headlessDockOwned = true
+                    val activeBinding = nativeBinding
+                    val previousRoot = nativeRoot
+                    if (previousRoot != null) {
+                        previousRoot.setOnClickListener(null)
+                        previousRoot.setOnTouchListener(null)
+                        previousRoot.isClickable = false
+                        previousRoot.isEnabled = false
+                        nativeRoot = null
+                    }
+                    if (activeBinding != null) {
+                        runCatching {
+                            nativeCapture?.updateOwner(
+                                activeBinding.owner,
+                                active = true,
+                                attached = true,
+                                sensitive = false,
+                            )
+                        }
+                    }
+                    hideOverlay()
+                    return START_NOT_STICKY
+                }
                 hideOverlay()
                 sessionOwnership.release()
                 demoteFromRecordingForeground()
@@ -640,11 +669,19 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     private fun stopServiceIfRootlessAndIdle(startId: Int) {
         if (rootView == null && !recording && !processing && !sessionOwnership.owned && nativeBinding?.active != true) {
+            val shouldShowDeferredOverlay = pendingShowOverlayAfterHeadless
+            pendingShowOverlayAfterHeadless = false
             headlessDockOwned = false
             revokeNativeRoot()
             demoteFromRecordingForeground()
             demoteTransientBridgeForegroundIfNeeded()
-            stopSelf(startId)
+            if (shouldShowDeferredOverlay && overlayDisplayAllowed() && canDrawOverlays()) {
+                if (!showOverlay()) {
+                    stopSelf(startId)
+                }
+            } else {
+                stopSelf(startId)
+            }
         }
     }
 
@@ -969,24 +1006,24 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             if (nativeCapture != null) nativeBinding?.let { it.active && it.ending } == true else processing
         ) || livePhase == OpenLessDockBridgeProtocol.STATE_PROCESSING
         when {
-            activeNow -> {
-                if (foregroundStart) {
-                    tryPromoteRecordingForeground(allowNativeBridge = true)
-                }
-                if (OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
-                    handleDockBridgeStop(
-                        sessionId = sessionId,
-                        startId = startId,
-                    )
-                }
-                demoteTransientBridgeForegroundIfNeeded()
-            }
             processingNow -> {
                 if (foregroundStart) {
                     tryPromoteRecordingForeground(allowNativeBridge = true)
                 }
                 if (OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
                     handleDockBridgeCancel(
+                        sessionId = sessionId,
+                        startId = startId,
+                    )
+                }
+                demoteTransientBridgeForegroundIfNeeded()
+            }
+            activeNow -> {
+                if (foregroundStart) {
+                    tryPromoteRecordingForeground(allowNativeBridge = true)
+                }
+                if (OpenLessDockBridge.matchesStopOrCancelSession(sessionId)) {
+                    handleDockBridgeStop(
                         sessionId = sessionId,
                         startId = startId,
                     )
@@ -1062,9 +1099,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     private fun maybeStopHeadlessAfterTerminalState() {
         legacyDockSessionId = 0L
         if (headlessDockOwned && rootView == null) {
-            headlessDockOwned = false
-            demoteFromRecordingForeground()
-            stopSelf(latestStartId)
+            stopServiceIfRootlessAndIdle(latestStartId)
         }
     }
 
@@ -1237,7 +1272,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     private fun clearAllOverlayRoots(): Int {
-        if (nativeRoot != null || !(headlessDockOwned && rootView == null && nativeBinding?.active == true)) {
+        if (nativeRoot != null || !(headlessDockOwned && nativeBinding?.active == true)) {
             revokeNativeRoot()
         }
         windowManager = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager

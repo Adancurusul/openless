@@ -412,6 +412,15 @@ class OpenLessDockBridgeTest {
         )
         assertEquals(50L, staleCancelTracker.activeSessionId())
         assertFalse(staleCancelTracker.isStartAborted(50L))
+
+        // Valid high STOP near MAX_VALID_SESSION_ID must NOT poison allocator watermark
+        val highStopTracker = OpenLessDockBridgeStateTracker()
+        assertEquals(
+            "idle" to (OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID - 1L),
+            highStopTracker.emitTerminalIdle(OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID - 1L),
+        )
+        val freshAllocated = highStopTracker.reserveDockStart(0L)
+        assertTrue(freshAllocated in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID)
     }
 
     @Test
