@@ -94,6 +94,44 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
     upgraded.includes('<action android:name="com.openless.app.action.DOCK_CANCEL_DICTATION" />'),
     'upgraded OpenLessDockBridgeReceiver must include real intent-filter action elements',
   );
+
+  // Commented permission/uses-permission/queries/receiver must NEVER shadow real elements or leave
+  // a real unprotected duplicate receiver un-upgraded.
+  writeFileSync(
+    manifest,
+    `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+      <!-- <permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="signature" /> -->
+      <!-- <uses-permission android:name="com.openless.dock.permission.DOCK_BRIDGE" /> -->
+      <!-- <queries><package android:name="com.openless.dock" /></queries> -->
+      <application>
+        <!-- <receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" /> -->
+        <receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" />
+        <receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" />
+        <activity android:name=".MainActivity" android:exported="true">${filter}</activity>
+      </application>
+    </manifest>`,
+  );
+  const commentedRes = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  assert.equal(commentedRes.status, 0, commentedRes.stderr);
+  const commentedOut = readFileSync(manifest, 'utf8');
+  const uncommented = commentedOut.replace(/<!--[\s\S]*?-->/g, '');
+  const livePerms = uncommented.match(/<permission\b[^>]*android:name="com\.openless\.dock\.permission\.DOCK_BRIDGE"[^>]*>/g) ?? [];
+  assert.equal(livePerms.length, 1, 'real signature permission must be inserted outside comments');
+  assert.ok(livePerms[0].includes('android:protectionLevel="signature"'));
+  assert.ok(
+    /<uses-permission\b[^>]*android:name="com\.openless\.dock\.permission\.DOCK_BRIDGE"/.test(uncommented),
+    'real uses-permission must be inserted outside comments',
+  );
+  assert.ok(
+    /<package\b[^>]*android:name="com\.openless\.dock"/.test(uncommented),
+    'real dock query package must be inserted outside comments',
+  );
+  const liveReceivers = uncommented.match(/<receiver\b[^>]*android:name="\.OpenLessDockBridgeReceiver"[^>]*>/g) ?? [];
+  assert.equal(liveReceivers.length, 1, 'duplicate real receivers must collapse to one canonical receiver');
+  assert.ok(
+    liveReceivers[0].includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"'),
+    'real receiver after commented receiver must be upgraded with DOCK_BRIDGE permission',
+  );
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }

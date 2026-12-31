@@ -143,17 +143,33 @@ function parseArgs(argv) {
   return { dryRun };
 }
 
-function permissionExists(manifestXml, permissionName) {
-  const escaped = permissionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`<uses-permission[^>]*android:name="${escaped}"[^>]*\\/?>`).test(manifestXml);
-}
-
 function stripXmlComments(xml) {
   return xml.replace(/<!--[\s\S]*?-->/g, '');
 }
 
+function maskXmlComments(xml) {
+  const comments = [];
+  const masked = xml.replace(/<!--[\s\S]*?-->/g, (comment) => {
+    const idx = comments.push(comment) - 1;
+    return `\u0000OPENLESS_XML_COMMENT_${idx}\u0000`;
+  });
+  return {
+    masked,
+    restore: (text) =>
+      text.replace(/\u0000OPENLESS_XML_COMMENT_(\d+)\u0000/g, (_, idx) => comments[Number(idx)]),
+  };
+}
+
+function permissionExists(manifestXml, permissionName) {
+  const escaped = permissionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`<uses-permission[^>]*android:name="${escaped}"[^>]*\\/?>`).test(
+    stripXmlComments(manifestXml),
+  );
+}
+
 function mergePermissionDefinitions(manifestXml) {
-  let content = manifestXml;
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
   let changed = false;
   for (const { name, protectionLevel } of PERMISSION_DEFINITIONS) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -190,11 +206,12 @@ function mergePermissionDefinitions(manifestXml) {
     content = `${content.slice(0, applicationIdx)}${canonical}\n${content.slice(applicationIdx)}`;
     changed = true;
   }
-  return { content, changed };
+  return { content: restore(content), changed };
 }
 
 function mergePermissions(manifestXml) {
-  let content = manifestXml;
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
   let changed = false;
   for (const name of PERMISSIONS) {
     if (permissionExists(content, name)) {
@@ -208,11 +225,12 @@ function mergePermissions(manifestXml) {
     content = `${content.slice(0, applicationIdx)}${line}\n${content.slice(applicationIdx)}`;
     changed = true;
   }
-  return { content, changed };
+  return { content: restore(content), changed };
 }
 
 function mergeQueries(manifestXml) {
-  let content = manifestXml;
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
   let changed = false;
   for (const pkg of QUERY_PACKAGES) {
     const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -233,7 +251,7 @@ function mergeQueries(manifestXml) {
     content = `${content.slice(0, applicationIdx)}${block}${content.slice(applicationIdx)}`;
     changed = true;
   }
-  return { content, changed };
+  return { content: restore(content), changed };
 }
 
 function ensureApplicationName(manifestXml) {
@@ -252,7 +270,8 @@ function snippetExists(manifestXml, marker) {
 }
 
 function mergeApplicationChildren(manifestXml) {
-  let content = manifestXml;
+  const { masked, restore } = maskXmlComments(manifestXml);
+  let content = masked;
   let changed = false;
 
   for (const snippet of SERVICE_SNIPPETS) {
@@ -260,29 +279,48 @@ function mergeApplicationChildren(manifestXml) {
     if (!marker) {
       continue;
     }
-    if (marker === '.OpenLessDockBridgeReceiver' && snippetExists(content, marker)) {
+    if (marker === '.OpenLessDockBridgeReceiver') {
       const receiverRe =
-        /<receiver\b([^>]*\bandroid:name="\.OpenLessDockBridgeReceiver"[^>]*)(?:\/>|>([\s\S]*?)<\/receiver>)/;
-      const match = content.match(receiverRe);
-      const attrs = match?.[1] ?? '';
-      const body = stripXmlComments(match?.[2] ?? '');
-      const hasAction = (action) =>
+        /<receiver\b([^>]*\bandroid:name="\.OpenLessDockBridgeReceiver"[^>]*)(?:\/>|>([\s\S]*?)<\/receiver>)/g;
+      const hasAction = (body, action) =>
         new RegExp(`<action\\b[^>]*\\bandroid:name="${action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*\\/>`).test(
           body,
         );
-      const hasProtection =
-        match != null &&
-        /\bandroid:permission="com\.openless\.dock\.permission\.DOCK_BRIDGE"/.test(attrs) &&
-        /\bandroid:exported="true"/.test(attrs) &&
-        hasAction('com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
-        hasAction('com.openless.app.action.DOCK_START_DICTATION') &&
-        hasAction('com.openless.app.action.DOCK_STOP_DICTATION') &&
-        hasAction('com.openless.app.action.DOCK_CANCEL_DICTATION') &&
-        hasAction('com.openless.app.action.DOCK_VOICE_POLISH');
-      if (!hasProtection && match) {
-        content = content.replace(receiverRe, snippet);
-        changed = true;
+      const isProtectedReceiver = (attrs, rawBody) => {
+        const body = rawBody ?? '';
+        return (
+          /\bandroid:permission="com\.openless\.dock\.permission\.DOCK_BRIDGE"/.test(attrs) &&
+          /\bandroid:exported="true"/.test(attrs) &&
+          hasAction(body, 'com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_START_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_STOP_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_CANCEL_DICTATION') &&
+          hasAction(body, 'com.openless.app.action.DOCK_VOICE_POLISH')
+        );
+      };
+      const realMatches = [...content.matchAll(receiverRe)];
+      if (realMatches.length > 0) {
+        const alreadySingleCanonical =
+          realMatches.length === 1 && isProtectedReceiver(realMatches[0][1], realMatches[0][2]);
+        if (!alreadySingleCanonical) {
+          let emittedCanonical = false;
+          content = content.replace(receiverRe, () => {
+            if (!emittedCanonical) {
+              emittedCanonical = true;
+              return snippet;
+            }
+            return '';
+          });
+          changed = true;
+        }
+        continue;
       }
+      const closingIdx = content.indexOf('</application>');
+      if (closingIdx === -1) {
+        throw new Error('Target manifest is missing </application>');
+      }
+      content = `${content.slice(0, closingIdx)}        ${snippet}\n${content.slice(closingIdx)}`;
+      changed = true;
       continue;
     }
     if (snippetExists(content, marker)) {
@@ -296,7 +334,7 @@ function mergeApplicationChildren(manifestXml) {
     changed = true;
   }
 
-  return { content, changed };
+  return { content: restore(content), changed };
 }
 
 function updateRuntimeServicePurpose(manifestXml) {

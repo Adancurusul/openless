@@ -48,7 +48,7 @@ class OpenLessDockBridgeTest {
                 sdkInt = 34,
                 sentFromUid = dockUid,
                 sentFromPackage = "com.openless.dock",
-                myUid = myUid,
+                dockUid = dockUid,
                 dockSignatureMatched = true,
                 bridgePermissionOwnedByDock = false,
             ),
@@ -58,7 +58,7 @@ class OpenLessDockBridgeTest {
                 sdkInt = 34,
                 sentFromUid = dockUid,
                 sentFromPackage = "com.openless.dock",
-                myUid = myUid,
+                dockUid = dockUid,
                 dockSignatureMatched = false,
                 bridgePermissionOwnedByDock = true,
             ),
@@ -68,7 +68,18 @@ class OpenLessDockBridgeTest {
                 sdkInt = 34,
                 sentFromUid = -1,
                 sentFromPackage = "com.openless.dock",
-                myUid = myUid,
+                dockUid = dockUid,
+                dockSignatureMatched = true,
+                bridgePermissionOwnedByDock = true,
+            ),
+        )
+        // UID mismatch (even when sentFromPackage claims com.openless.dock or sentFromUid == myUid) is rejected
+        assertFalse(
+            OpenLessDockBridgeAuth.isAuthorizedSender(
+                sdkInt = 34,
+                sentFromUid = myUid,
+                sentFromPackage = "com.openless.dock",
+                dockUid = dockUid,
                 dockSignatureMatched = true,
                 bridgePermissionOwnedByDock = true,
             ),
@@ -78,7 +89,7 @@ class OpenLessDockBridgeTest {
                 sdkInt = 34,
                 sentFromUid = dockUid,
                 sentFromPackage = "com.evil.spoof",
-                myUid = myUid,
+                dockUid = dockUid,
                 dockSignatureMatched = true,
                 bridgePermissionOwnedByDock = true,
             ),
@@ -88,7 +99,7 @@ class OpenLessDockBridgeTest {
                 sdkInt = 34,
                 sentFromUid = dockUid,
                 sentFromPackage = "com.openless.dock",
-                myUid = myUid,
+                dockUid = dockUid,
                 dockSignatureMatched = true,
                 bridgePermissionOwnedByDock = true,
             ),
@@ -98,7 +109,7 @@ class OpenLessDockBridgeTest {
                 sdkInt = 33,
                 sentFromUid = -1,
                 sentFromPackage = null,
-                myUid = myUid,
+                dockUid = dockUid,
                 dockSignatureMatched = true,
                 bridgePermissionOwnedByDock = true,
             ),
@@ -171,8 +182,9 @@ class OpenLessDockBridgeTest {
         val tracker = OpenLessDockBridgeStateTracker()
         assertEquals(7L, tracker.reserveDockStart(7L))
         assertTrue(tracker.isPendingStartReservation(7L))
-        // Pending start reservation must NEVER report live recording phase before service begins
+        // Pending start reservation must NEVER report live recording phase or force snapshot before service begins
         assertEquals(OpenLessDockBridgeProtocol.STATE_IDLE, tracker.currentLivePhaseState())
+        assertNull(tracker.forceCurrentPhaseSnapshot())
         // Foreign capsule frame arriving during reservation must NOT consume or adopt the reservation
         assertNull(tracker.onCapsuleState("recording", "uuid-foreign"))
         assertTrue(tracker.isPendingStartReservation(7L))
@@ -185,6 +197,11 @@ class OpenLessDockBridgeTest {
         assertTrue(tracker.isStartAborted(7L))
         assertTrue(tracker.consumeAbortedStart(7L))
         assertTrue(tracker.consumeAbortedStart(7L))
+
+        // Terminating a live Dock session also tombstones that ID against queued POLISH/START replay
+        assertEquals(9L, tracker.beginDockSession(9L))
+        assertEquals("idle" to 9L, tracker.emitTerminalIdle(9L))
+        assertTrue(tracker.isStartAborted(9L))
     }
 
     @Test

@@ -71,14 +71,16 @@ object OpenLessDockBridgeAuth {
         sdkInt: Int,
         sentFromUid: Int,
         sentFromPackage: String?,
-        myUid: Int,
+        dockUid: Int,
         dockSignatureMatched: Boolean,
         bridgePermissionOwnedByDock: Boolean,
     ): Boolean {
         if (!dockSignatureMatched || !bridgePermissionOwnedByDock) return false
         if (sdkInt >= 34) {
-            if (sentFromUid < 0) return false
-            return sentFromUid == myUid || sentFromPackage == OpenLessDockBridgeProtocol.DOCK_PACKAGE
+            return sentFromUid >= 0 &&
+                dockUid >= 0 &&
+                sentFromUid == dockUid &&
+                sentFromPackage == OpenLessDockBridgeProtocol.DOCK_PACKAGE
         }
         return true
     }
@@ -273,8 +275,11 @@ class OpenLessDockBridgeStateTracker {
     }
 
     fun forceCurrentPhaseSnapshot(): Pair<String, Long>? {
-        if (activeNumericSessionId <= 0L || activePhaseRank !in 1..2) return null
-        val state = currentPhaseState()
+        if (activeSessionReservedForStart || activeNumericSessionId <= 0L || activePhaseRank !in 1..2) {
+            return null
+        }
+        val state = currentLivePhaseState()
+        if (state == OpenLessDockBridgeProtocol.STATE_IDLE) return null
         lastEmittedState = state
         lastEmittedSessionId = activeNumericSessionId
         return state to activeNumericSessionId
@@ -285,11 +290,15 @@ class OpenLessDockBridgeStateTracker {
             (requestedSessionId <= 0L || requestedSessionId == activeNumericSessionId)
         ) {
             val id = activeNumericSessionId
+            if (activeSessionOwnedByDock) {
+                recordAbortedStart(id)
+            }
             clearActiveSession()
             return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, id)
         }
         if (requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
             if (requestedSessionId > watermark) watermark = requestedSessionId
+            recordAbortedStart(requestedSessionId)
             // Never clear an unrelated active session when reporting terminal idle for an older ID.
             return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, requestedSessionId)
         }
@@ -523,16 +532,25 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             -1 to null
         }
 
+        val dockUid = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageUid(OpenLessDockBridgeProtocol.DOCK_PACKAGE, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageUid(OpenLessDockBridgeProtocol.DOCK_PACKAGE, 0)
+            }
+        }.getOrDefault(-1)
+
         if (!OpenLessDockBridgeAuth.isAuthorizedSender(
                 sdkInt = Build.VERSION.SDK_INT,
                 sentFromUid = senderUid,
                 sentFromPackage = senderPkg,
-                myUid = Process.myUid(),
+                dockUid = dockUid,
                 dockSignatureMatched = signatureMatched,
                 bridgePermissionOwnedByDock = permOwnedByTrustedPeer,
             )
         ) {
-            Log.w(TAG, "Rejected unauthorized dock bridge action=$action senderUid=$senderUid pkg=$senderPkg")
+            Log.w(TAG, "Rejected unauthorized dock bridge action=$action senderUid=$senderUid dockUid=$dockUid pkg=$senderPkg")
             return
         }
 
@@ -586,7 +604,9 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE,
             OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH,
             -> {
-                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_START &&
+                if ((action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
+                        action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH) &&
+                    sessionId > 0L &&
                     OpenLessDockBridge.isStartAborted(sessionId)
                 ) {
                     OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
@@ -599,14 +619,15 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     resultCode = Activity.RESULT_OK
                     return
                 }
-                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_START &&
+                if ((action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
+                        action == OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE) &&
                     OpenLessDockBridge.isSessionActive() &&
                     OpenLessDockBridge.activeSessionId() != sessionId
                 ) {
                     OpenLessDockBridge.reemitCurrentPhase(appCtx)
                     Log.i(
                         TAG,
-                        "Ignored competing DOCK_START session=$sessionId while activeSession=${OpenLessDockBridge.activeSessionId()}",
+                        "Ignored stale/competing $action session=$sessionId while activeSession=${OpenLessDockBridge.activeSessionId()}",
                     )
                     return
                 }
