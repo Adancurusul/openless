@@ -163,8 +163,8 @@ class OpenLessDockBridgeStateTracker {
     fun markPendingStartAborted(sessionId: Long): Boolean {
         if (!isPendingStartReservation(sessionId)) return false
         val targetId = activeNumericSessionId
-        recordAbortedStart(targetId)
         clearActiveSession()
+        recordAbortedStart(targetId)
         return true
     }
 
@@ -277,10 +277,11 @@ class OpenLessDockBridgeStateTracker {
         activeSessionReservedForStart = false
         val emission = recordEmission(mapped, sessionId)
         if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
-            if (activeSessionOwnedByDock) {
+            val wasDockOwned = activeSessionOwnedByDock
+            clearActiveSession()
+            if (wasDockOwned) {
                 recordAbortedStart(sessionId)
             }
-            clearActiveSession()
         }
         return emission
     }
@@ -315,10 +316,11 @@ class OpenLessDockBridgeStateTracker {
             (requestedSessionId <= 0L || requestedSessionId == activeNumericSessionId)
         ) {
             val id = activeNumericSessionId
-            if (activeSessionOwnedByDock) {
+            val wasDockOwned = activeSessionOwnedByDock
+            clearActiveSession()
+            if (wasDockOwned) {
                 recordAbortedStart(id)
             }
-            clearActiveSession()
             return recordEmission(OpenLessDockBridgeProtocol.STATE_IDLE, id)
         }
         if (requestedSessionId in 1L until OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
@@ -358,13 +360,14 @@ class OpenLessDockBridgeStateTracker {
     private fun recordAbortedStart(sessionId: Long) {
         if (sessionId <= 0L || sessionId <= retiredSessionFloor) return
         abortedStartSessions.add(sessionId)
-        if (abortedStartSessions.size > MAX_RETIRED_IDS) {
-            val lowest = abortedStartSessions.minOrNull() ?: return
-            abortedStartSessions.remove(lowest)
-            val safeCap = if (activeNumericSessionId > 0L) activeNumericSessionId - 1L else lowest
-            val nextFloor = minOf(lowest, safeCap)
-            if (nextFloor > retiredSessionFloor) {
-                retiredSessionFloor = nextFloor
+        while (abortedStartSessions.size > MAX_RETIRED_IDS) {
+            val candidate = abortedStartSessions
+                .filter { activeNumericSessionId == 0L || it < activeNumericSessionId }
+                .minOrNull()
+                ?: break
+            abortedStartSessions.remove(candidate)
+            if (candidate > retiredSessionFloor) {
+                retiredSessionFloor = candidate
             }
         }
     }

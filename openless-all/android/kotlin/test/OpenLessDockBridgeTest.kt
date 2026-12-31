@@ -234,6 +234,15 @@ class OpenLessDockBridgeTest {
         }
         assertTrue(tracker.isStartAborted(12L))
         assertTrue(tracker.isStartAborted(20L))
+
+        // Eviction NEVER drops a low ID uncovered by floor when cancelling a low ID after 64+ higher IDs
+        val t2 = OpenLessDockBridgeStateTracker()
+        for (sid in 2L..66L) {
+            t2.emitTerminalIdle(sid)
+        }
+        t2.reserveDockStart(1L)
+        assertTrue(t2.markPendingStartAborted(1L))
+        assertTrue(t2.isStartAborted(1L))
     }
 
     @Test

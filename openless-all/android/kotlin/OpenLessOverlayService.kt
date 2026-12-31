@@ -393,6 +393,10 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 legacyActiveSessionUuid = null
             } else if (cleanUuid != null) {
                 if (legacyActiveSessionUuid != null && legacyActiveSessionUuid != cleanUuid) {
+                    if (headlessDockOwned || legacyDockSessionId > 0L) {
+                        // Ignore foreign UUID frames while Dock owns the active legacy capture.
+                        return
+                    }
                     retireLegacyUuid(legacyActiveSessionUuid)
                 }
                 legacyActiveSessionUuid = cleanUuid
@@ -606,11 +610,13 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             if (activeBinding?.active == true) {
                 if (nativeBindingDockSessionId > 0L && nativeBindingDockSessionId == sessionId) {
                     OpenLessDockBridge.beginDockSession(this, sessionId)
-                    if (activeBinding.ending) {
-                        OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, sessionId)
-                    } else if (activeBinding.sessionId != null) {
-                        // Only report STATE_RECORDING after native producer has confirmed capture start.
-                        OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_RECORDING, sessionId)
+                    if (activeBinding.sessionId != null) {
+                        val state = if (activeBinding.ending) {
+                            OpenLessDockBridgeProtocol.STATE_PROCESSING
+                        } else {
+                            OpenLessDockBridgeProtocol.STATE_RECORDING
+                        }
+                        OpenLessDockBridge.emitStateForSession(this, state, sessionId)
                     }
                 } else {
                     // Unrelated overlay-native capture already owns the producer; release Dock reservation cleanly.
