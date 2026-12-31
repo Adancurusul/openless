@@ -50,8 +50,12 @@ object OpenLessDockBridgeProtocol {
 
     fun isValidCommandSessionId(action: String?, sessionId: Long): Boolean {
         if (action == null || action !in supportedActions) return false
-        if (sessionId < 0L || sessionId >= MAX_INCOMING_SESSION_ID) return false
-        return if (action == ACTION_DOCK_POLISH) true else sessionId > 0L
+        if (sessionId < 0L) return false
+        return when (action) {
+            ACTION_DOCK_STOP, ACTION_DOCK_CANCEL -> sessionId in 1L until MAX_VALID_SESSION_ID
+            ACTION_DOCK_POLISH -> sessionId < MAX_INCOMING_SESSION_ID
+            else -> sessionId in 1L until MAX_INCOMING_SESSION_ID
+        }
     }
 
     fun mapCapsuleState(rawState: String?): String? = when (rawState?.trim()?.lowercase()) {
@@ -74,7 +78,7 @@ object OpenLessDockBridgeProtocol {
     /** Parses (phase, sessionId) from OpenLessNative.nativeBackendSnapshot() JSON payload. */
     fun parseLegacyBackendDictationSnapshot(snapshotJson: String?): Pair<String, String?>? {
         if (snapshotJson.isNullOrBlank()) return null
-        val jsonParsed = try {
+        try {
             val root = org.json.JSONObject(snapshotJson)
             if (!root.optBoolean("ok", false)) return null
             val dictation = root.optJSONObject("payload")?.optJSONObject("dictation") ?: return null
@@ -84,17 +88,12 @@ object OpenLessDockBridgeProtocol {
                 .takeUnless { it.isEmpty() || it == "null" }
             return phase to sessionId
         } catch (err: RuntimeException) {
-            if (err.message?.contains("not mocked", ignoreCase = true) == true ||
+            val isJvmAndroidStub = err.message?.contains("not mocked", ignoreCase = true) == true ||
                 err.message?.contains("Stub!", ignoreCase = true) == true
-            ) {
-                null
-            } else {
-                return null
-            }
+            if (!isJvmAndroidStub) return null
         } catch (_: Throwable) {
             return null
         }
-        if (jsonParsed != null) return jsonParsed
         if (!okTrueRegex.containsMatchIn(snapshotJson)) return null
         val dictationBody = dictationObjectRegex.find(snapshotJson)?.groupValues?.getOrNull(1) ?: return null
         val phase = phaseFieldRegex.find(dictationBody)?.groupValues?.getOrNull(1)?.trim()
@@ -218,13 +217,13 @@ class OpenLessDockBridgeStateTracker {
     }
 
     fun markSessionAbortedIfInactive(sessionId: Long) {
-        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) return
+        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) return
         if (activeNumericSessionId == sessionId) return
         recordAbortedStart(sessionId)
     }
 
     fun markForeignStopOrCancelAborted(sessionId: Long) {
-        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) return
+        if (sessionId <= 0L || sessionId >= OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) return
         if (isForeignMirroredSession(sessionId)) {
             recordAbortedStart(sessionId)
         }
@@ -294,7 +293,7 @@ class OpenLessDockBridgeStateTracker {
     }
 
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean {
-        if (incomingSessionId <= 0L || incomingSessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) {
+        if (incomingSessionId <= 0L || incomingSessionId >= OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID) {
             return false
         }
         val active = activeNumericSessionId

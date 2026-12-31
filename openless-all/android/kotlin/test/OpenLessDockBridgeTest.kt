@@ -34,6 +34,25 @@ class OpenLessDockBridgeTest {
                 OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID,
             ),
         )
+        // Auto-allocated IDs in [MAX_INCOMING_SESSION_ID, MAX_VALID_SESSION_ID) remain stoppable/cancellable
+        assertTrue(
+            OpenLessDockBridgeProtocol.isValidCommandSessionId(
+                OpenLessDockBridgeProtocol.ACTION_DOCK_STOP,
+                OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID,
+            ),
+        )
+        assertTrue(
+            OpenLessDockBridgeProtocol.isValidCommandSessionId(
+                OpenLessDockBridgeProtocol.ACTION_DOCK_CANCEL,
+                OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID - 1L,
+            ),
+        )
+        assertFalse(
+            OpenLessDockBridgeProtocol.isValidCommandSessionId(
+                OpenLessDockBridgeProtocol.ACTION_DOCK_STOP,
+                OpenLessDockBridgeProtocol.MAX_VALID_SESSION_ID,
+            ),
+        )
         assertTrue(OpenLessDockBridgeProtocol.isValidCommandSessionId(OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH, 0L))
         assertFalse(OpenLessDockBridgeProtocol.isValidCommandSessionId("com.evil.OTHER", 1L))
     }

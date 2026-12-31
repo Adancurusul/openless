@@ -89,6 +89,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     private var pendingSwipe: SwipeDirection? = null
     private var swipeConsumed = false
     private var headlessDockOwned = false
+    private var pendingShowOverlayAfterHeadless = false
     private var transientBridgeForegroundActive = false
     private var latestStartId = 0
     private var nativeBindingDockSessionId = 0L
@@ -116,6 +117,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     private fun bindNativeRoot(root: View) {
         val bridge = nativeCapture ?: return
         if (nativeRoot === root && nativeBinding != null) return
+        if (headlessDockOwned && nativeRoot == null && nativeBinding?.active == true) return
         revokeNativeRoot()
         check(nativeTargetEpoch < Long.MAX_VALUE)
         val owner = CaptureProducerOwner(CaptureProducerSource.OVERLAY, nativeGeneration, ++nativeTargetEpoch)
@@ -316,10 +318,18 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     OpenLessDockBridge.emitTerminalIdleForNativeUuid(this, session)
                 }
                 if (headlessDockOwned && rootView == null) {
+                    val shouldShowDeferredOverlay = pendingShowOverlayAfterHeadless
+                    pendingShowOverlayAfterHeadless = false
                     headlessDockOwned = false
                     revokeNativeRoot()
                     demoteTransientBridgeForegroundIfNeeded()
-                    stopSelf(latestStartId)
+                    if (shouldShowDeferredOverlay && overlayDisplayAllowed() && canDrawOverlays()) {
+                        if (!showOverlay()) {
+                            stopSelf(latestStartId)
+                        }
+                    } else {
+                        stopSelf(latestStartId)
+                    }
                 }
             }
         }
@@ -369,13 +379,15 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         return NativeEndOutcome.DELIVERED
     }
 
-    private fun retireLegacyUuid(uuid: String?) {
+    private fun retireLegacyUuid(uuid: String?, propagateToDockBridge: Boolean = false) {
         val clean = uuid?.trim()?.takeIf { it.isNotEmpty() } ?: return
         retiredLegacyUuids.add(clean)
         if (retiredLegacyUuids.size > 64) {
             retiredLegacyUuids.remove(retiredLegacyUuids.first())
         }
-        OpenLessDockBridge.retireNativeSessionUuid(clean)
+        if (propagateToDockBridge) {
+            OpenLessDockBridge.retireNativeSessionUuid(clean)
+        }
     }
 
     private fun readLegacyBackendDictationSnapshot(): Pair<String, String?>? {
@@ -394,7 +406,6 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
      */
     internal fun isUnboundLegacyStartupAbortAuthoritative(cleanUuid: String?): Boolean {
         if (nativeCapture != null) return false
-        if (cleanUuid != null && retiredLegacyUuids.contains(cleanUuid)) return false
         if (legacyActiveSessionUuid != null) return cleanUuid == legacyActiveSessionUuid
         val snapshot = readLegacyBackendDictationSnapshot() ?: return true
         val (phase, snapshotUuid) = snapshot
@@ -422,12 +433,12 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             val isStartupAbortTerminal = state == "cancelled" || state == "error"
             if (isTerminal) {
                 if (cleanUuid != null && legacyActiveSessionUuid != null && cleanUuid != legacyActiveSessionUuid) {
-                    retireLegacyUuid(cleanUuid)
+                    retireLegacyUuid(cleanUuid, propagateToDockBridge = true)
                     return
                 }
                 if (cleanUuid != null && legacyActiveSessionUuid == null && (headlessDockOwned || legacyDockSessionId > 0L)) {
                     if (!isStartupAbortTerminal || !isUnboundLegacyStartupAbortAuthoritative(cleanUuid)) {
-                        retireLegacyUuid(cleanUuid)
+                        retireLegacyUuid(cleanUuid, propagateToDockBridge = true)
                         return
                     }
                 }
@@ -439,7 +450,9 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                         return
                     }
                 }
-                retireLegacyUuid(cleanUuid ?: legacyActiveSessionUuid)
+                // Normal matching terminal frame: retire locally only so OpenLessOverlayBridge's
+                // subsequent dockBridgeListener still consumes this frame and emits idle to Dock.
+                retireLegacyUuid(cleanUuid ?: legacyActiveSessionUuid, propagateToDockBridge = false)
                 legacyActiveSessionUuid = null
             } else if (cleanUuid != null) {
                 if (legacyActiveSessionUuid != null && legacyActiveSessionUuid != cleanUuid) {
@@ -551,6 +564,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 beginDictationFromOverlay()
             }
             ACTION_HIDE -> {
+                pendingShowOverlayAfterHeadless = false
                 val hasActiveHeadlessCapture = headlessDockOwned && rootView == null &&
                     (recording || processing || nativeBinding?.active == true)
                 if (hasActiveHeadlessCapture) {
@@ -710,6 +724,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                             OpenLessDockBridgeProtocol.STATE_RECORDING
                         }
                         OpenLessDockBridge.emitStateForSession(this, state, sessionId)
+                        OpenLessDockBridge.reemitCurrentPhase(this)
                     }
                 } else {
                     // Unrelated overlay-native capture already owns the producer; release Dock reservation cleanly.
@@ -755,6 +770,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     OpenLessDockBridgeProtocol.STATE_RECORDING
                 }
                 OpenLessDockBridge.emitStateForSession(this, state, sessionId)
+                OpenLessDockBridge.reemitCurrentPhase(this)
             } else {
                 OpenLessDockBridge.abortPendingDockStart(sessionId)
                 if (sessionId > 0L && !OpenLessDockBridge.isSessionActive()) {
@@ -776,7 +792,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         if (rootView == null) {
             headlessDockOwned = true
         }
-        retireLegacyUuid(legacyActiveSessionUuid)
+        retireLegacyUuid(legacyActiveSessionUuid, propagateToDockBridge = true)
         legacyActiveSessionUuid = null
         beginDictationFromOverlay(translation = false)
         if (recording) {
@@ -917,8 +933,8 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 return
             }
             legacyDockSessionId = 0L
-            retireLegacyUuid(legacyActiveSessionUuid)
-            retireLegacyUuid(cancellingSnapshotUuid)
+            retireLegacyUuid(legacyActiveSessionUuid, propagateToDockBridge = true)
+            retireLegacyUuid(cancellingSnapshotUuid, propagateToDockBridge = true)
             legacyActiveSessionUuid = null
             sessionOwnership.release()
             recording = false
@@ -1056,7 +1072,8 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         nativeAlive = false
         val staleLegacyDockId = legacyDockSessionId
         legacyDockSessionId = 0L
-        retireLegacyUuid(legacyActiveSessionUuid)
+        pendingShowOverlayAfterHeadless = false
+        retireLegacyUuid(legacyActiveSessionUuid, propagateToDockBridge = true)
         legacyActiveSessionUuid = null
         revokeNativeRoot()
         if (nativeCapture == null && staleLegacyDockId > 0L) {
@@ -1148,8 +1165,15 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
 
     private fun showOverlay(): Boolean = withOverlayLock {
         if (!overlayDisplayAllowed()) {
+            pendingShowOverlayAfterHeadless = false
             clearAllOverlayRoots()
             Log.i(TAG, "overlay show skipped by preference")
+            return@withOverlayLock false
+        }
+        if (nativeCapture != null && headlessDockOwned && rootView == null && nativeBinding?.active == true) {
+            // Preserve active headless native Dock capture; attach bubble automatically once recording finishes.
+            pendingShowOverlayAfterHeadless = true
+            Log.i(TAG, "overlay show deferred until active headless Dock capture ends")
             return@withOverlayLock false
         }
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -1174,6 +1198,11 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     private fun replaceOverlay() = withOverlayLock {
+        if (nativeCapture != null && headlessDockOwned && rootView == null && nativeBinding?.active == true) {
+            pendingShowOverlayAfterHeadless = overlayDisplayAllowed()
+            Log.i(TAG, "overlay replace deferred until active headless Dock capture ends")
+            return@withOverlayLock
+        }
         windowManager = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
         reconcileOverlayRoots()
         val removed = clearAllOverlayRoots()
@@ -1347,7 +1376,9 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     }
             }
         if (roots.isEmpty()) {
-            revokeNativeRoot()
+            if (!(headlessDockOwned && nativeBinding?.active == true)) {
+                revokeNativeRoot()
+            }
             rootView = null
             layoutParams = null
             return
