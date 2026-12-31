@@ -259,16 +259,27 @@ class OpenLessDockBridgeTest {
         assertEquals("recording" to 7L, t3.forceCurrentPhaseSnapshot())
         assertEquals("idle" to 7L, t3.onCapsuleState("done", "uuid-authoritative-7"))
 
-        // Legacy Dock start awaiting first UUID-bearing frame must also ignore delayed UUID-less terminal idle
+        // Legacy Dock start awaiting first UUID-bearing frame ignores delayed UUID-less "idle"/"done",
+        // while immediately terminating cleanly on an unretired startup "error"/"cancelled" (with or without UUID).
         val t4 = OpenLessDockBridgeStateTracker()
         assertEquals(15L, t4.beginDockSession(15L, requiresNativeUuid = false))
         assertNull(t4.onCapsuleState("idle", null))
         assertNull(t4.onCapsuleState("done", null))
         assertEquals(15L, t4.activeSessionId())
         assertFalse(t4.isStartAborted(15L))
-        assertEquals("recording" to 15L, t4.onCapsuleState("recording", "uuid-legacy-15"))
-        assertEquals("idle" to 15L, t4.onCapsuleState("done", "uuid-legacy-15"))
+        assertEquals("idle" to 15L, t4.onCapsuleState("error", "uuid-legacy-startup-err-15"))
+        assertEquals(0L, t4.activeSessionId())
         assertTrue(t4.isStartAborted(15L))
+        // Retired startup-error UUID cannot resurrect as a foreign session
+        assertNull(t4.onCapsuleState("recording", "uuid-legacy-startup-err-15"))
+
+        // Pre-bind native termination explicitly retiring UUID prevents delayed recording resurrection
+        val t5 = OpenLessDockBridgeStateTracker()
+        assertEquals(16L, t5.beginDockSession(16L, requiresNativeUuid = true))
+        t5.retireNativeSessionUuid("uuid-native-prebind-cancelled")
+        assertEquals("idle" to 16L, t5.emitTerminalIdle(16L))
+        assertNull(t5.onCapsuleState("recording", "uuid-native-prebind-cancelled"))
+        assertEquals(0L, t5.activeSessionId())
     }
 
     @Test

@@ -222,6 +222,11 @@ class OpenLessDockBridgeStateTracker {
         }
     }
 
+    fun retireNativeSessionUuid(nativeSessionUuid: String?) {
+        val cleanUuid = nativeSessionUuid?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        retireNativeUuid(cleanUuid)
+    }
+
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean {
         if (incomingSessionId <= 0L || incomingSessionId >= OpenLessDockBridgeProtocol.MAX_INCOMING_SESSION_ID) {
             return false
@@ -276,9 +281,12 @@ class OpenLessDockBridgeStateTracker {
             activeSessionReservedForStart = false
             return recordEmission(mapped, activeNumericSessionId)
         }
+        val rawLower = rawState?.trim()?.lowercase()
+        val isStartupAbortTerminal = rawLower == "error" || rawLower == "cancelled"
         if (cleanUuid != null && activeNativeSessionUuid == null) {
-            if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
-                // Uncorrelated terminal frame from a different prior UUID must never adopt or clear a fresh Dock session.
+            if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE && !isStartupAbortTerminal) {
+                // Uncorrelated "idle"/"done" from a prior UUID must never adopt or clear a fresh Dock session,
+                // while an unretired "error"/"cancelled" legitimately terminates a failed legacy startup.
                 retireNativeUuid(cleanUuid)
                 return null
             }
@@ -286,11 +294,11 @@ class OpenLessDockBridgeStateTracker {
         } else if (cleanUuid == null && (
                 activeNativeSessionUuid != null ||
                     activeSessionRequiresNativeUuid ||
-                    (activeSessionOwnedByDock && mapped == OpenLessDockBridgeProtocol.STATE_IDLE)
+                    (activeSessionOwnedByDock && mapped == OpenLessDockBridgeProtocol.STATE_IDLE && !isStartupAbortTerminal)
                 )
         ) {
             // Once bound to a canonical native UUID, while awaiting native UUID confirmation, or
-            // when an unrelated UUID-less terminal frame arrives for a Dock-owned session, ignore it.
+            // when an unrelated UUID-less "idle"/"done" arrives for a Dock-owned session, ignore it.
             return null
         }
 
@@ -531,6 +539,10 @@ object OpenLessDockBridge {
         synchronized(lock) { tracker.bindNativeSessionUuid(dockSessionId, nativeSessionUuid) }
     }
 
+    fun retireNativeSessionUuid(nativeSessionUuid: String?) {
+        synchronized(lock) { tracker.retireNativeSessionUuid(nativeSessionUuid) }
+    }
+
     fun matchesStopOrCancelSession(incomingSessionId: Long): Boolean =
         synchronized(lock) { tracker.matchesStopOrCancelSession(incomingSessionId) }
 
@@ -553,10 +565,10 @@ object OpenLessDockBridge {
         deliverStateToDock(context.applicationContext, emission.first, emission.second)
     }
 
-    fun reemitCurrentPhase(context: Context) {
+    fun reemitCurrentPhase(context: Context): Boolean {
         attach(context)
-        val snapshot = synchronized(lock) { tracker.forceCurrentPhaseSnapshot() } ?: return
-        deliverStateToDock(context.applicationContext, snapshot.first, snapshot.second)
+        val snapshot = synchronized(lock) { tracker.forceCurrentPhaseSnapshot() } ?: return false
+        return deliverStateToDock(context.applicationContext, snapshot.first, snapshot.second)
     }
 
     fun emitTerminalIdleForSession(context: Context, sessionId: Long) {
@@ -591,10 +603,12 @@ object OpenLessDockBridge {
         trustedDefiner && baseProtection == PermissionInfo.PROTECTION_SIGNATURE
     }.getOrDefault(false)
 
-    private fun deliverStateToDock(context: Context, state: String, sessionId: Long) {
-        if (!broadcastStateToDock(context, state, sessionId)) {
+    private fun deliverStateToDock(context: Context, state: String, sessionId: Long): Boolean {
+        val sent = broadcastStateToDock(context, state, sessionId)
+        if (!sent) {
             synchronized(lock) { tracker.rollbackEmission(state, sessionId) }
         }
+        return sent
     }
 
     private fun broadcastStateToDock(context: Context, state: String, sessionId: Long): Boolean {
