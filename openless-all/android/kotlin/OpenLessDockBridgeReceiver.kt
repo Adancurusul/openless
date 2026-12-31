@@ -281,11 +281,8 @@ class OpenLessDockBridgeStateTracker {
         activeSessionReservedForStart = false
         val emission = recordEmission(mapped, sessionId)
         if (mapped == OpenLessDockBridgeProtocol.STATE_IDLE) {
-            val wasDockOwned = activeSessionOwnedByDock
             clearActiveSession()
-            if (wasDockOwned) {
-                recordAbortedStart(sessionId)
-            }
+            recordAbortedStart(sessionId)
         }
         return emission
     }
@@ -606,7 +603,6 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
         OpenLessDockBridge.attach(appCtx)
         Log.i(TAG, "Accepted dock bridge action=$action session=$sessionId senderUid=$senderUid pkg=$senderPkg")
         val isNativeHost = appCtx is OpenLessProducerCaptureOwner
-
         when (action) {
             OpenLessDockBridgeProtocol.ACTION_DOCK_STOP,
             OpenLessDockBridgeProtocol.ACTION_DOCK_CANCEL,
@@ -616,10 +612,10 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     resultCode = Activity.RESULT_OK
                     return
                 }
-                if (isNativeHost && OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
-                    // Native IME owns this capture lease; overlay cannot stop it—never falsely emit idle.
+                if (OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+                    // Non-Dock producer owns this capture; overlay/Dock cannot stop it—never falsely emit idle.
                     OpenLessDockBridge.reemitCurrentPhase(appCtx)
-                    Log.i(TAG, "Refused $action for foreign mirrored native session=$sessionId")
+                    Log.i(TAG, "Refused $action for foreign mirrored session=$sessionId (nativeHost=$isNativeHost)")
                     return
                 }
                 if (OpenLessDockBridge.markPendingStartAborted(sessionId)) {
@@ -658,6 +654,12 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     resultCode = Activity.RESULT_OK
                     return
                 }
+                if (OpenLessDockBridge.isForeignMirroredSession(0L)) {
+                    // Never allow Dock START/TOGGLE/POLISH to hijack or stop a foreign mirrored session.
+                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
+                    Log.i(TAG, "Refused $action while foreign mirrored session=${OpenLessDockBridge.activeSessionId()} is active")
+                    return
+                }
                 if ((action == OpenLessDockBridgeProtocol.ACTION_DOCK_START ||
                         action == OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE) &&
                     OpenLessDockBridge.isSessionActive() &&
@@ -679,14 +681,6 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                         TAG,
                         "Ignored cross-session DOCK_POLISH session=$sessionId while activeSession=${OpenLessDockBridge.activeSessionId()}",
                     )
-                    return
-                }
-                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_TOGGLE &&
-                    isNativeHost &&
-                    OpenLessDockBridge.isForeignMirroredSession(OpenLessDockBridge.activeSessionId())
-                ) {
-                    OpenLessDockBridge.reemitCurrentPhase(appCtx)
-                    Log.i(TAG, "Refused DOCK_TOGGLE for foreign mirrored native session")
                     return
                 }
                 if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH &&

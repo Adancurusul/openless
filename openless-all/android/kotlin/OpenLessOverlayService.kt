@@ -609,6 +609,12 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             stopSelf(startId)
             return
         }
+        if (OpenLessDockBridge.isForeignMirroredSession(0L) || nativeMirrorSession != null) {
+            OpenLessDockBridge.abortPendingDockStart(sessionId)
+            OpenLessDockBridge.reemitCurrentPhase(this)
+            demoteTransientBridgeForegroundIfNeeded()
+            return
+        }
         if (nativeCapture != null) {
             val activeBinding = nativeBinding
             if (activeBinding?.active == true) {
@@ -629,12 +635,6 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                         OpenLessDockBridge.emitTerminalIdleForSession(this, sessionId)
                     }
                 }
-                demoteTransientBridgeForegroundIfNeeded()
-                return
-            }
-            if (nativeMirrorSession != null) {
-                OpenLessDockBridge.abortPendingDockStart(sessionId)
-                OpenLessDockBridge.reemitCurrentPhase(this)
                 demoteTransientBridgeForegroundIfNeeded()
                 return
             }
@@ -739,13 +739,17 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             }
             return
         }
+        if (OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+            OpenLessDockBridge.reemitCurrentPhase(this)
+            return
+        }
         val ownsLegacyDockSession = legacyDockSessionId > 0L && legacyDockSessionId == sessionId
         val bridgeRecording = OpenLessDockBridge.currentLivePhaseState() == OpenLessDockBridgeProtocol.STATE_RECORDING
         if (ownsLegacyDockSession && (recording || bridgeRecording)) {
             if (stopRecordingFromOverlay(translation = false)) {
                 OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, sessionId)
             }
-        } else if (recording || processing || sessionOwnership.owned) {
+        } else if (recording || processing || sessionOwnership.owned || OpenLessDockBridge.isSessionActive()) {
             // Unmirrored/non-Dock legacy capture is live; never stop it or report false idle.
             OpenLessDockBridge.reemitCurrentPhase(this)
         } else {
@@ -785,6 +789,10 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                     stopSelf(startId)
                 }
             }
+            return
+        }
+        if (OpenLessDockBridge.isForeignMirroredSession(sessionId)) {
+            OpenLessDockBridge.reemitCurrentPhase(this)
             return
         }
         val ownsLegacyDockSession = legacyDockSessionId > 0L && legacyDockSessionId == sessionId
@@ -867,11 +875,11 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 }
                 demoteTransientBridgeForegroundIfNeeded()
             }
-            else -> handleDockBridgeStart(
-                sessionId = sessionId,
-                startId = startId,
-                foregroundStart = foregroundStart,
-            )
+            else -> {
+                // Idle TOGGLE is already routed to ACTION_DOCK_START by OpenLessDockBridgeReceiver;
+                // never restart a microphone capture if the targeted session ended before delivery.
+                demoteTransientBridgeForegroundIfNeeded()
+            }
         }
     }
 
