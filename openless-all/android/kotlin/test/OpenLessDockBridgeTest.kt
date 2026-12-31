@@ -167,20 +167,28 @@ class OpenLessDockBridgeTest {
     }
 
     @Test
-    fun immediateCancelBeforeQueuedStartRecordsAbortTombstone() {
+    fun immediateCancelBeforeQueuedStartRecordsPersistentAbortTombstone() {
         val tracker = OpenLessDockBridgeStateTracker()
         assertEquals(7L, tracker.reserveDockStart(7L))
+        assertTrue(tracker.isPendingStartReservation(7L))
+        // Pending start reservation must NEVER report live recording phase before service begins
+        assertEquals(OpenLessDockBridgeProtocol.STATE_IDLE, tracker.currentLivePhaseState())
+        // Foreign capsule frame arriving during reservation must NOT consume or adopt the reservation
+        assertNull(tracker.onCapsuleState("recording", "uuid-foreign"))
         assertTrue(tracker.isPendingStartReservation(7L))
 
         // CANCEL arrives in receiver before OpenLessOverlayService runs queued START(7)
         assertTrue(tracker.markPendingStartAborted(7L))
         assertFalse(tracker.isRecordingOrProcessing())
+        // Tombstone is non-consuming so duplicate queued START(7) intents are all aborted
+        assertTrue(tracker.isStartAborted(7L))
+        assertTrue(tracker.isStartAborted(7L))
         assertTrue(tracker.consumeAbortedStart(7L))
-        assertFalse(tracker.consumeAbortedStart(7L))
+        assertTrue(tracker.consumeAbortedStart(7L))
     }
 
     @Test
-    fun overlayProducerBindingAllowsRetryAfterRejectedTermination() {
+    fun overlayProducerBindingAllowsRetryAfterRejectedTerminationAndPreservesStopOnCancelFailure() {
         var req = 0L
         val owner = CaptureProducerOwner(CaptureProducerSource.OVERLAY, generation = 1L, targetEpoch = 1L)
         val binding = OverlayProducerBinding(owner) { ++req }
@@ -191,13 +199,24 @@ class OpenLessDockBridgeTest {
 
         val firstCancel = binding.end(cancel = true)
         assertNotNull(firstCancel)
-        // Simulate native bounded command queue rejecting cancel delivery
         assertTrue(binding.endDeliveryFailed(firstCancel!!.requestId, firstCancel.action))
         assertFalse(binding.ending)
 
-        // Subsequent retry must be emitted instead of permanently suppressed
         val retryCancel = binding.end(cancel = true)
         assertNotNull(retryCancel)
         assertEquals("cancel", retryCancel!!.action)
+
+        // Now verify failed CANCEL upgrade during async startup restores prior deferred STOP
+        val b2 = OverlayProducerBinding(owner) { ++req }
+        val s2 = b2.start()!!
+        assertNull(b2.end(cancel = false)) // Deferred STOP waiting for started()
+        assertTrue(b2.ending)
+        val cancelUpgrade = b2.end(cancel = true)!!
+        assertEquals("cancel", cancelUpgrade.action)
+        assertTrue(b2.endDeliveryFailed(cancelUpgrade.requestId, cancelUpgrade.action))
+        assertTrue(b2.ending)
+        val replay = b2.started(s2.requestId, UUID.randomUUID().toString())
+        assertNotNull(replay)
+        assertEquals("stop", replay!!.action)
     }
 }

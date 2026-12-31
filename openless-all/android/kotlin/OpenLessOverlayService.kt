@@ -256,11 +256,26 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
                 }
                 if (pending != null) {
                     pendingNativeVoiceEdit = false
-                    if (!sendNative(pending)) {
+                    if (sendNative(pending)) {
+                        if (pending.action == "stop" && boundDockId > 0L) {
+                            OpenLessDockBridge.emitStateForSession(
+                                this,
+                                OpenLessDockBridgeProtocol.STATE_PROCESSING,
+                                boundDockId,
+                            )
+                        }
+                    } else {
                         binding.endDeliveryFailed(pending.requestId, pending.action)
                         recording = true
                         processing = false
                         applyVisualState(OverlayVisualState.Recording)
+                        if (boundDockId > 0L) {
+                            OpenLessDockBridge.emitStateForSession(
+                                this,
+                                OpenLessDockBridgeProtocol.STATE_RECORDING,
+                                boundDockId,
+                            )
+                        }
                     }
                 } else if (!binding.ending && pendingNativeVoiceEdit) {
                     pendingNativeVoiceEdit = false
@@ -309,22 +324,34 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         }
     }
 
-    private fun endNative(cancel: Boolean = false, translation: Boolean = false, quickNote: Boolean = false): Boolean {
-        val binding = nativeBinding ?: return false
-        if (!binding.active) return false
+    private enum class NativeEndOutcome {
+        DELIVERED,
+        DEFERRED_UNTIL_STARTED,
+        FAILED,
+    }
+
+    private fun endNative(cancel: Boolean = false, translation: Boolean = false, quickNote: Boolean = false): NativeEndOutcome {
+        val binding = nativeBinding ?: return NativeEndOutcome.FAILED
+        if (!binding.active) return NativeEndOutcome.FAILED
         val command = binding.end(cancel = cancel, translation = translation, quickNote = quickNote)
-            ?: return binding.ending
+            ?: return if (binding.ending) NativeEndOutcome.DEFERRED_UNTIL_STARTED else NativeEndOutcome.FAILED
         recording = false
         processing = true
         applyVisualState(OverlayVisualState.Processing)
         if (!sendNative(command)) {
             binding.endDeliveryFailed(command.requestId, command.action)
-            recording = true
-            processing = false
-            applyVisualState(OverlayVisualState.Recording)
-            return false
+            if (binding.ending) {
+                recording = false
+                processing = true
+                applyVisualState(OverlayVisualState.Processing)
+            } else {
+                recording = true
+                processing = false
+                applyVisualState(OverlayVisualState.Recording)
+            }
+            return NativeEndOutcome.FAILED
         }
-        return true
+        return NativeEndOutcome.DELIVERED
     }
 
     override fun onCapsuleStateChangedWithSession(state: String, message: String?, level: Float, sessionId: String?) {
@@ -641,7 +668,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         }
         if (nativeCapture != null) {
             if (nativeBinding?.active == true) {
-                if (endNative(cancel = false)) {
+                if (endNative(cancel = false) == NativeEndOutcome.DELIVERED) {
                     val targetId = nativeBindingDockSessionId.takeIf { it > 0L } ?: sessionId
                     OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, targetId)
                 }
@@ -658,7 +685,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             }
             return
         }
-        val bridgeRecording = OpenLessDockBridge.currentPhaseState() == OpenLessDockBridgeProtocol.STATE_RECORDING
+        val bridgeRecording = OpenLessDockBridge.currentLivePhaseState() == OpenLessDockBridgeProtocol.STATE_RECORDING
         if (recording || bridgeRecording) {
             if (stopRecordingFromOverlay(translation = false)) {
                 OpenLessDockBridge.emitStateForSession(this, OpenLessDockBridgeProtocol.STATE_PROCESSING, sessionId)
@@ -696,9 +723,18 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
             }
             return
         }
-        if (recording || processing || sessionOwnership.owned || OpenLessDockBridge.isSessionActive()) {
+        val hasLiveLegacySession = recording || processing || sessionOwnership.owned ||
+            OpenLessDockBridge.currentLivePhaseState() != OpenLessDockBridgeProtocol.STATE_IDLE
+        if (hasLiveLegacySession) {
+            try {
+                OpenLessNative.nativeCancelDictation()
+            } catch (error: Throwable) {
+                Log.w(TAG, "legacy dock bridge cancel failed", error)
+                showToast("取消录音失败，请重试")
+                OpenLessDockBridge.reemitCurrentPhase(this)
+                return
+            }
             sessionOwnership.release()
-            runCatching { OpenLessNative.nativeCancelDictation() }
             recording = false
             processing = false
             longPressRecording = false
@@ -718,12 +754,21 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         startId: Int,
         foregroundStart: Boolean = false,
     ) {
+        if (OpenLessDockBridge.isPendingStartReservation(sessionId)) {
+            handleDockBridgeStart(
+                sessionId = sessionId,
+                startId = startId,
+                foregroundStart = foregroundStart,
+            )
+            return
+        }
+        val livePhase = OpenLessDockBridge.currentLivePhaseState()
         val activeNow = (
             if (nativeCapture != null) nativeBinding?.let { it.active && !it.ending } == true else recording
-        ) || OpenLessDockBridge.currentPhaseState() == OpenLessDockBridgeProtocol.STATE_RECORDING
+        ) || livePhase == OpenLessDockBridgeProtocol.STATE_RECORDING
         val processingNow = (
             if (nativeCapture != null) nativeBinding?.let { it.active && it.ending } == true else processing
-        ) || OpenLessDockBridge.currentPhaseState() == OpenLessDockBridgeProtocol.STATE_PROCESSING
+        ) || livePhase == OpenLessDockBridgeProtocol.STATE_PROCESSING
         when {
             activeNow -> {
                 if (foregroundStart) {
@@ -758,6 +803,13 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
         startId: Int,
         foregroundStart: Boolean = false,
     ) {
+        if (sessionId > 0L && OpenLessDockBridge.isSessionActive() && OpenLessDockBridge.activeSessionId() != sessionId) {
+            if (foregroundStart) {
+                honorForegroundStartContract(true)
+                demoteTransientBridgeForegroundIfNeeded()
+            }
+            return
+        }
         if (nativeCapture != null) {
             val binding = nativeBinding
             if (binding != null && binding.active && !binding.ending) {
@@ -1517,7 +1569,7 @@ class OpenLessOverlayService : Service(), OpenLessOverlayBridge.OverlayStateList
     }
 
     private fun stopRecordingFromOverlay(translation: Boolean = false): Boolean {
-        if (nativeCapture != null) { return endNative(translation = translation) }
+        if (nativeCapture != null) { return endNative(translation = translation) == NativeEndOutcome.DELIVERED }
         sessionOwnership.release()
         return try {
             recording = false

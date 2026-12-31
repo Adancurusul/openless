@@ -129,6 +129,14 @@ class OpenLessDockBridgeStateTracker {
         else -> OpenLessDockBridgeProtocol.STATE_IDLE
     }
 
+    /** Returns only confirmed live phases; never reports a pending start reservation as recording. */
+    fun currentLivePhaseState(): String = when {
+        activeSessionReservedForStart -> OpenLessDockBridgeProtocol.STATE_IDLE
+        activePhaseRank == 1 -> OpenLessDockBridgeProtocol.STATE_RECORDING
+        activePhaseRank == 2 -> OpenLessDockBridgeProtocol.STATE_PROCESSING
+        else -> OpenLessDockBridgeProtocol.STATE_IDLE
+    }
+
     fun reserveDockStart(dockSessionId: Long): Long {
         val id = normalizeDockSessionId(dockSessionId)
         abortedStartSessions.remove(id)
@@ -158,8 +166,10 @@ class OpenLessDockBridgeStateTracker {
         return true
     }
 
-    fun consumeAbortedStart(sessionId: Long): Boolean =
-        sessionId > 0L && abortedStartSessions.remove(sessionId)
+    fun isStartAborted(sessionId: Long): Boolean =
+        sessionId > 0L && abortedStartSessions.contains(sessionId)
+
+    fun consumeAbortedStart(sessionId: Long): Boolean = isStartAborted(sessionId)
 
     fun beginDockSession(dockSessionId: Long): Long {
         if (activeNumericSessionId > 0L &&
@@ -194,6 +204,11 @@ class OpenLessDockBridgeStateTracker {
         val cleanUuid = nativeSessionUuid?.trim()?.takeIf { it.isNotEmpty() }
 
         if (cleanUuid != null && retiredNativeUuids.contains(cleanUuid)) {
+            return null
+        }
+
+        // Do not let unrelated foreign capsule frames adopt or clear a pending Dock start reservation.
+        if (activeSessionReservedForStart) {
             return null
         }
 
@@ -394,8 +409,10 @@ object OpenLessDockBridge {
     fun markPendingStartAborted(sessionId: Long): Boolean =
         synchronized(lock) { tracker.markPendingStartAborted(sessionId) }
 
-    fun consumeAbortedStart(sessionId: Long): Boolean =
-        synchronized(lock) { tracker.consumeAbortedStart(sessionId) }
+    fun isStartAborted(sessionId: Long): Boolean =
+        synchronized(lock) { tracker.isStartAborted(sessionId) }
+
+    fun consumeAbortedStart(sessionId: Long): Boolean = isStartAborted(sessionId)
 
     fun beginDockSession(context: Context, dockSessionId: Long): Long {
         attach(context)
@@ -411,6 +428,8 @@ object OpenLessDockBridge {
         synchronized(lock) { tracker.isForeignMirroredSession(sessionId) }
 
     fun currentPhaseState(): String = synchronized(lock) { tracker.currentPhaseState() }
+
+    fun currentLivePhaseState(): String = synchronized(lock) { tracker.currentLivePhaseState() }
 
     fun activeSessionId(): Long = synchronized(lock) { tracker.activeSessionId() }
 
@@ -568,6 +587,19 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
             OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH,
             -> {
                 if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_START &&
+                    OpenLessDockBridge.isStartAborted(sessionId)
+                ) {
+                    OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
+                    return
+                }
+                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_START &&
+                    OpenLessDockBridge.isPendingStartReservation(sessionId)
+                ) {
+                    // Duplicate queued START for the exact same pending reservation: ACK without double-dispatch.
+                    resultCode = Activity.RESULT_OK
+                    return
+                }
+                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_START &&
                     OpenLessDockBridge.isSessionActive() &&
                     OpenLessDockBridge.activeSessionId() != sessionId
                 ) {
@@ -575,6 +607,17 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     Log.i(
                         TAG,
                         "Ignored competing DOCK_START session=$sessionId while activeSession=${OpenLessDockBridge.activeSessionId()}",
+                    )
+                    return
+                }
+                if (action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH &&
+                    sessionId > 0L &&
+                    OpenLessDockBridge.isSessionActive() &&
+                    OpenLessDockBridge.activeSessionId() != sessionId
+                ) {
+                    Log.i(
+                        TAG,
+                        "Ignored cross-session DOCK_POLISH session=$sessionId while activeSession=${OpenLessDockBridge.activeSessionId()}",
                     )
                     return
                 }
@@ -599,9 +642,10 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                     OpenLessDockBridge.emitTerminalIdleForSession(appCtx, sessionId)
                     return
                 }
-                val serviceAction = when (action) {
-                    OpenLessDockBridgeProtocol.ACTION_DOCK_START -> OpenLessOverlayService.ACTION_DOCK_START
-                    OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH -> OpenLessOverlayService.ACTION_DOCK_POLISH
+                val serviceAction = when {
+                    action == OpenLessDockBridgeProtocol.ACTION_DOCK_START -> OpenLessOverlayService.ACTION_DOCK_START
+                    action == OpenLessDockBridgeProtocol.ACTION_DOCK_POLISH -> OpenLessOverlayService.ACTION_DOCK_POLISH
+                    willStartRecording -> OpenLessOverlayService.ACTION_DOCK_START
                     else -> OpenLessOverlayService.ACTION_DOCK_TOGGLE
                 }
                 val reservedSessionId = if (willStartRecording && !OpenLessDockBridge.isSessionActive()) {
@@ -612,8 +656,13 @@ class OpenLessDockBridgeReceiver : BroadcastReceiver() {
                 val effectiveSessionId = if (reservedSessionId > 0L) reservedSessionId else sessionId
                 if (dispatchToOverlayService(appCtx, serviceAction, effectiveSessionId, allowForegroundFallback = willStartRecording)) {
                     resultCode = Activity.RESULT_OK
-                } else if (reservedSessionId > 0L) {
-                    OpenLessDockBridge.abortPendingDockStart(reservedSessionId)
+                } else {
+                    if (reservedSessionId > 0L) {
+                        OpenLessDockBridge.abortPendingDockStart(reservedSessionId)
+                    }
+                    if (!OpenLessDockBridge.isSessionActive() && effectiveSessionId > 0L) {
+                        OpenLessDockBridge.emitTerminalIdleForSession(appCtx, effectiveSessionId)
+                    }
                 }
             }
         }

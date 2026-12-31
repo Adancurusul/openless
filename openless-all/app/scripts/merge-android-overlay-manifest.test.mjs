@@ -66,10 +66,11 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
     assert.deepEqual(JSON.parse(parsed.stdout), ['.OpenLessBackendWarmupActivity']);
   }
 
-  // Pre-existing unprotected receiver and non-signature permission must be upgraded
+  // Pre-existing unprotected receiver (including comment-spoofed permission) and non-self-closing
+  // non-signature permission must be upgraded cleanly.
   writeFileSync(
     manifest,
-    `<manifest xmlns:android="http://schemas.android.com/apk/res/android"><permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="normal" /><application><receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true" /><activity android:name=".MainActivity" android:exported="true">${filter}</activity></application></manifest>`,
+    `<manifest xmlns:android="http://schemas.android.com/apk/res/android"><permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="normal"></permission><application><receiver android:name=".OpenLessDockBridgeReceiver" android:exported="true"><!-- android:permission="com.openless.dock.permission.DOCK_BRIDGE" com.openless.app.action.DOCK_TOGGLE_DICTATION com.openless.app.action.DOCK_START_DICTATION com.openless.app.action.DOCK_STOP_DICTATION com.openless.app.action.DOCK_CANCEL_DICTATION com.openless.app.action.DOCK_VOICE_POLISH --></receiver><activity android:name=".MainActivity" android:exported="true">${filter}</activity></application></manifest>`,
   );
   const upgradedRes = spawnSync(process.execPath, [script], { encoding: 'utf8' });
   assert.equal(upgradedRes.status, 0, upgradedRes.stderr);
@@ -78,15 +79,20 @@ print(json.dumps([a.get(ns+'name') for a in root.findall('./application/activity
     upgraded.includes(
       '<permission android:name="com.openless.dock.permission.DOCK_BRIDGE" android:protectionLevel="signature" />',
     ),
-    'non-signature DOCK_BRIDGE permission must be upgraded to signature',
+    'non-signature non-self-closing DOCK_BRIDGE permission must be upgraded to signature',
   );
   assert.ok(
-    upgraded.includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"'),
-    'pre-existing bare OpenLessDockBridgeReceiver must be replaced with signature-protected receiver',
+    !upgraded.includes('android:protectionLevel="normal"'),
+    'downgraded permission must not survive merge',
+  );
+  const receiverOpenTag = upgraded.match(/<receiver\b[^>]*android:name="\.OpenLessDockBridgeReceiver"[^>]*>/)?.[0] ?? '';
+  assert.ok(
+    receiverOpenTag.includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"'),
+    'comment-spoofed OpenLessDockBridgeReceiver must be replaced with real permission attribute on opening tag',
   );
   assert.ok(
-    upgraded.includes('com.openless.app.action.DOCK_CANCEL_DICTATION'),
-    'upgraded OpenLessDockBridgeReceiver must include all dock intent actions',
+    upgraded.includes('<action android:name="com.openless.app.action.DOCK_CANCEL_DICTATION" />'),
+    'upgraded OpenLessDockBridgeReceiver must include real intent-filter action elements',
   );
 } finally {
   rmSync(sandbox, { recursive: true, force: true });

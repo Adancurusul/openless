@@ -148,19 +148,38 @@ function permissionExists(manifestXml, permissionName) {
   return new RegExp(`<uses-permission[^>]*android:name="${escaped}"[^>]*\\/?>`).test(manifestXml);
 }
 
+function stripXmlComments(xml) {
+  return xml.replace(/<!--[\s\S]*?-->/g, '');
+}
+
 function mergePermissionDefinitions(manifestXml) {
   let content = manifestXml;
   let changed = false;
   for (const { name, protectionLevel } of PERMISSION_DEFINITIONS) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const tagRe = new RegExp(`<permission\\b[^>]*android:name="${escaped}"[^>]*\\/>`);
+    const tagRe = new RegExp(
+      `<permission\\b([^>]*\\bandroid:name="${escaped}"[^>]*)\\s*(?:\\/>|>[\\s\\S]*?<\\/permission>)`,
+      'g',
+    );
     const canonical = `    <permission android:name="${name}" android:protectionLevel="${protectionLevel}" />`;
-    const match = content.match(tagRe);
-    if (match) {
-      if (match[0].includes(`android:protectionLevel="${protectionLevel}"`)) {
+    const matches = [...content.matchAll(tagRe)];
+    if (matches.length > 0) {
+      const firstAttrs = matches[0][1];
+      const alreadyCanonical =
+        matches.length === 1 &&
+        matches[0][0].endsWith('/>') &&
+        new RegExp(`\\bandroid:protectionLevel="${protectionLevel}"`).test(firstAttrs);
+      if (alreadyCanonical) {
         continue;
       }
-      content = content.replace(tagRe, canonical.trim());
+      let replacedFirst = false;
+      content = content.replace(tagRe, () => {
+        if (!replacedFirst) {
+          replacedFirst = true;
+          return canonical.trim();
+        }
+        return '';
+      });
       changed = true;
       continue;
     }
@@ -243,18 +262,24 @@ function mergeApplicationChildren(manifestXml) {
     }
     if (marker === '.OpenLessDockBridgeReceiver' && snippetExists(content, marker)) {
       const receiverRe =
-        /<receiver\b[^>]*android:name="\.OpenLessDockBridgeReceiver"[^>]*(?:\/>|>[\s\S]*?<\/receiver>)/;
-      const existing = content.match(receiverRe)?.[0];
+        /<receiver\b([^>]*\bandroid:name="\.OpenLessDockBridgeReceiver"[^>]*)(?:\/>|>([\s\S]*?)<\/receiver>)/;
+      const match = content.match(receiverRe);
+      const attrs = match?.[1] ?? '';
+      const body = stripXmlComments(match?.[2] ?? '');
+      const hasAction = (action) =>
+        new RegExp(`<action\\b[^>]*\\bandroid:name="${action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*\\/>`).test(
+          body,
+        );
       const hasProtection =
-        existing &&
-        existing.includes('android:permission="com.openless.dock.permission.DOCK_BRIDGE"') &&
-        existing.includes('android:exported="true"') &&
-        existing.includes('com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
-        existing.includes('com.openless.app.action.DOCK_START_DICTATION') &&
-        existing.includes('com.openless.app.action.DOCK_STOP_DICTATION') &&
-        existing.includes('com.openless.app.action.DOCK_CANCEL_DICTATION') &&
-        existing.includes('com.openless.app.action.DOCK_VOICE_POLISH');
-      if (!hasProtection && existing) {
+        match != null &&
+        /\bandroid:permission="com\.openless\.dock\.permission\.DOCK_BRIDGE"/.test(attrs) &&
+        /\bandroid:exported="true"/.test(attrs) &&
+        hasAction('com.openless.app.action.DOCK_TOGGLE_DICTATION') &&
+        hasAction('com.openless.app.action.DOCK_START_DICTATION') &&
+        hasAction('com.openless.app.action.DOCK_STOP_DICTATION') &&
+        hasAction('com.openless.app.action.DOCK_CANCEL_DICTATION') &&
+        hasAction('com.openless.app.action.DOCK_VOICE_POLISH');
+      if (!hasProtection && match) {
         content = content.replace(receiverRe, snippet);
         changed = true;
       }
